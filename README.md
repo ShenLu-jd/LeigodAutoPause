@@ -1,8 +1,8 @@
 # LeigodAutoPause
 
-![Release](https://img.shields.io/github/v/release/ShenLu-jd/LeigodAutoPause?style=flat-square&label=release)
-![CI](https://img.shields.io/github/actions/workflow/status/ShenLu-jd/LeigodAutoPause/ci-release.yml?style=flat-square&label=CI)
-![License](https://img.shields.io/github/license/ShenLu-jd/LeigodAutoPause?style=flat-square)
+[![Release](https://img.shields.io/github/v/release/ShenLu-jd/LeigodAutoPause?style=flat-square&label=release)](https://github.com/ShenLu-jd/LeigodAutoPause/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/ShenLu-jd/LeigodAutoPause/ci-release.yml?style=flat-square&label=CI)](https://github.com/ShenLu-jd/LeigodAutoPause/actions/workflows/ci-release.yml)
+[![License](https://img.shields.io/github/license/ShenLu-jd/LeigodAutoPause?style=flat-square)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)
 ![Runtime](https://img.shields.io/badge/.NET%2010-Native%20AOT-512BD4?style=flat-square)
 
@@ -10,7 +10,7 @@
 
 | 指标 | 实测表现（Windows 10/11 x64） |
 | --- | --- |
-| 后台常驻内存 | 空闲 **`2.6 MB`**，首次触发暂停后稳态 **`4.5 MB`** |
+| 后台常驻内存 | 常驻约 **`1–5 MB`** |
 | CPU 占用 | 稳态 **`0%`** |
 | 安装包 / 单文件体积 | `Setup.exe` 约 **`4.1 MB`**，Native AOT EXE 约 **`5.1 MB`** |
 | 外部依赖 | **零依赖**（无需安装 .NET 运行时） |
@@ -52,7 +52,7 @@
 
 ### 5. 极致轻量化与隐形体验
 - 无 GUI 主窗口、无常驻托盘图标，仅在真正执行暂停或需要强提醒时弹出短暂气泡通知。
-- 采用单次 Toolhelp 进程快照、零分配进程名预过滤、PID 路径缓存、空闲态降频轮询与懒加载 `HttpClient`，稳态 CPU 为 `0%`，内存稳定控制在 `2.6–4.5 MB`。
+- 采用单次 Toolhelp 进程快照、零分配进程名预过滤、PID 路径缓存、空闲态降频轮询与懒加载 `HttpClient`，稳态 CPU 为 `0%`，内存基本控制在 `1–5 MB`。
 
 ## 常用 CLI 命令
 
@@ -90,9 +90,6 @@ leigod-pause stop                             # 停止后台守护进程
 
 **Q：如果以后雷神升级不再往日志输出 Token 怎么办？**  
 程序不会报错崩溃，而是无缝进入「降级智能提醒」模式：关闭雷神、关机或睡眠前疑似未暂停时弹出带提示音的提醒，并在下次解锁桌面后补充强提醒。
-
-**Q：为什么从命令提示符（CMD）运行 CLI 后有时候要多按一下回车？**  
-由于主程序采用无黑框窗口子系统（`WinExe`）以保证后台静默运行，CLI 输出通过 `AttachConsole` 附着父终端；在 CMD 中这是 Windows 子系统的正常显示现象，不影响命令执行结果（在结尾加 `| more` 可立即归还提示符）。
 
 ## 数据存储与隐私安全
 

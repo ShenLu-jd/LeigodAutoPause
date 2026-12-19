@@ -7,10 +7,14 @@ internal static unsafe class NativeMethods
 {
     // ---- 控制台与标准句柄 ----
     public const uint ATTACH_PARENT_PROCESS = 0xFFFFFFFF;
+    public const int STD_INPUT_HANDLE = -10;
     public const int STD_OUTPUT_HANDLE = -11;
     public const int STD_ERROR_HANDLE = -12;
     public const uint FILE_TYPE_DISK = 0x0001;
     public const uint FILE_TYPE_PIPE = 0x0003;
+    // WriteConsoleInputW 键盘事件类型与回车虚拟键码，用于在 WinExe CLI 退出后触发父终端重绘提示符。
+    public const ushort KEY_EVENT = 0x0001;
+    public const ushort VK_RETURN = 0x000D;
 
     // ---- Toolhelp 进程快照 ----
     public const uint TH32CS_SNAPPROCESS = 0x00000002;
@@ -75,6 +79,26 @@ internal static unsafe class NativeMethods
     public const uint CRYPTPROTECT_UI_FORBIDDEN = 0x00000001;
 
     public delegate nint WndProcDelegate(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    // Win32 INPUT_RECORD 的键盘事件布局（EventType 占 2 字节 + 2 字节对齐填充 + 16 字节 KEY_EVENT_RECORD，总长 20 字节）。
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
+    public struct INPUT_RECORD_KEY
+    {
+        // 事件类型：键盘事件固定为 KEY_EVENT (0x0001)。
+        [FieldOffset(0)] public ushort EventType;
+        // 1 表示按键按下，0 表示按键释放。
+        [FieldOffset(4)] public int bKeyDown;
+        // 按键重复次数（通常为 1）。
+        [FieldOffset(8)] public ushort wRepeatCount;
+        // 虚拟键码（如回车 VK_RETURN = 0x000D）。
+        [FieldOffset(10)] public ushort wVirtualKeyCode;
+        // 硬件扫描码（软注入可置 0）。
+        [FieldOffset(12)] public ushort wVirtualScanCode;
+        // 对应的 UTF-16 字符（回车为 '\r'）。
+        [FieldOffset(14)] public char UnicodeChar;
+        // 修饰键状态标志位。
+        [FieldOffset(16)] public uint dwControlKeyState;
+    }
 
     // Toolhelp 进程快照条目，szExeFile 为最大 MAX_PATH(260) 的 UTF-16 零终止进程文件名。
     [StructLayout(LayoutKind.Sequential)]
@@ -163,6 +187,22 @@ internal static unsafe class NativeMethods
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool AttachConsole(uint dwProcessId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool FreeConsole();
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetNumberOfConsoleInputEvents(nint hConsoleInput, out uint lpcNumberOfEvents);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool WriteConsoleInputW(
+        nint hConsoleInput,
+        INPUT_RECORD_KEY* lpBuffer,
+        uint nLength,
+        out uint lpNumberOfEventsWritten);
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern nint GetStdHandle(int nStdHandle);

@@ -34,43 +34,49 @@ internal static class Program
         }
 
         bool hasConsole = ConsoleHelper.AttachParentIfNeeded();
-
-        if (args.Length == 0)
+        try
         {
-            // 在 CMD/PowerShell 中无参数调用仍打印帮助；在资源管理器双击或点击开始菜单（无父控制台）时直接后台拉起守护并给予气泡反馈。
-            if (hasConsole)
+            if (args.Length == 0)
+            {
+                // 在 CMD/PowerShell 中无参数调用仍打印帮助；在资源管理器双击或点击开始菜单（无父控制台）时直接后台拉起守护并给予气泡反馈。
+                if (hasConsole)
+                {
+                    PrintHelp();
+                    return 0;
+                }
+
+                return RunInteractiveDoubleClick(config, tokenStore, logger);
+            }
+
+            if (IsHelpArg(args[0]))
             {
                 PrintHelp();
                 return 0;
             }
 
-            return RunInteractiveDoubleClick(config, tokenStore, logger);
+            string cmd = args[0].ToLowerInvariant();
+            string[] rest = args.Length > 1 ? args[1..] : [];
+
+            return cmd switch
+            {
+                "status" => RunStatusAsync(config, tokenStore).GetAwaiter().GetResult(),
+                "sync" => RunSync(config, tokenStore, logger),
+                "pause" => RunPauseAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
+                "games" => RunGames(config),
+                "game" => RunGameRule(rest, config),
+                "config" => RunConfig(rest, config),
+                "doctor" => RunDoctor(config, tokenStore, logger),
+                "logs" => RunLogs(rest, logger),
+                "test-notify" => RunTestNotify(rest, logger),
+                "stop" => RunStop(),
+                "uninstall-cleanup" => RunUninstallCleanup(),
+                _ => UnknownCommand(cmd)
+            };
         }
-
-        if (IsHelpArg(args[0]))
+        finally
         {
-            PrintHelp();
-            return 0;
+            ConsoleHelper.RestorePromptIfAttached();
         }
-
-        string cmd = args[0].ToLowerInvariant();
-        string[] rest = args.Length > 1 ? args[1..] : [];
-
-        return cmd switch
-        {
-            "status" => RunStatusAsync(config, tokenStore).GetAwaiter().GetResult(),
-            "sync" => RunSync(config, tokenStore, logger),
-            "pause" => RunPauseAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
-            "games" => RunGames(config),
-            "game" => RunGameRule(rest, config),
-            "config" => RunConfig(rest, config),
-            "doctor" => RunDoctor(config, tokenStore, logger),
-            "logs" => RunLogs(rest, logger),
-            "test-notify" => RunTestNotify(rest, logger),
-            "stop" => RunStop(),
-            "uninstall-cleanup" => RunUninstallCleanup(),
-            _ => UnknownCommand(cmd)
-        };
     }
 
     /// <summary>
