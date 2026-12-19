@@ -8,8 +8,8 @@
 - **双日志自动同步 Token**：以共享只读方式读取雷神官方 `resources\llogs\http-*.log` 与 `socket-*.log`（兼容 AppData 回退目录），提取最新 `account_token` 并通过 Windows DPAPI 加密持久化，免除频繁短信登录。
 - **双层防线（自动暂停 + 降级智能提醒）**：
   - **主路径（有可用 Token）**：雷神退出或系统关机/休眠时立即调用 `/api/user/pause`（双域名自动 failover，400803 幂等视为已暂停）；断网或突然断电遗留的会话会在下次开机/唤醒后自动补停。
-  - **降级态（无 Token / 未来官方脱敏日志）**：先核查 `main-*.log` 是否存在 `ipc handle pause-user-time` 避免误报；普通关闭立即弹出警告提醒，关机时短暂提示（约 3.5 秒，不死锁）并落盘状态，下次开机/唤醒弹强提醒注明已过去时长。
-- **纯后台隐形运行**：无 GUI 窗口、无常驻托盘图标，仅在暂停成功或需要强提醒时弹出短暂系统气泡通知。
+  - **降级态（无 Token / 未来官方脱敏日志）**：先核查 `main-*.log` 是否存在 `ipc handle pause-user-time` 避免误报；普通关闭立即弹出警告提醒，关机时短暂提示（约 3.5 秒，不死锁）并落盘状态，下次开机/唤醒在桌面解锁后弹强提醒并注明已过去时长。
+- **纯后台隐形运行**：无 GUI 窗口、无常驻托盘图标，仅在暂停成功或需要强提醒时弹出带系统提示音的短暂气泡通知。
 
 ## 开发与构建（Rider 2026 / CLI）
 
@@ -41,7 +41,10 @@ leigod-pause status                           # 查看守护、雷神、日志�
 leigod-pause doctor                           # 只读自检安装目录与官方日志健康度（不输出明文 Token）
 leigod-pause sync                             # 立即从官方 llogs 只读同步并加密保存 Token
 leigod-pause pause                            # 手动立即暂停一次
-leigod-pause config --notify off              # 关闭暂停成功静音通知
+leigod-pause logs [行数]                       # 查看 app.log 路径与最近 N 行日志（默认 30）
+leigod-pause test-notify [warn]               # 弹出带系统提示音的测试气泡通知
+leigod-pause --daemon --simulate-no-token     # 纯内存模拟无 Token 降级态（不修改 token.dat）
+leigod-pause config --notify off              # 关闭暂停成功提示音通知
 leigod-pause config --fallback-reminder on    # 开关无 Token 降级强提醒
 leigod-pause config --shutdown-warn on        # 开关无 Token 关机短暂提示
 leigod-pause stop                             # 停止后台守护进程

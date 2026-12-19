@@ -109,3 +109,18 @@ function HasValidLeigodDir: Boolean;
 begin
   Result := (LeigodDirPage.Values[0] <> '') and (FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'leigod.exe') or FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'resources\app.asar'));
 end;
+
+// 覆盖安装或升级前先向已运行的旧守护发送停止信号，避免替换 leigod-pause.exe 时报文件占用。
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExistingExe: string;
+  ResultCode: Integer;
+begin
+  Result := '';
+  ExistingExe := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(ExistingExe) then
+  begin
+    Exec(ExistingExe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(600);
+  end;
+end;
