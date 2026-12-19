@@ -115,6 +115,8 @@ public sealed class LlogsScannerTests : IDisposable
             Encoding.UTF8);
 
         Assert.True(LlogsScanner.TryParseLogLineTimestampUtc("[4700][2026-12-19 16:08:39.193] [info]", out DateTimeOffset logUtc));
+        // 同步文件修改时间至样例日志时间，避免 CI 运行机系统日期早于 2026-12-19 时触发 HasManualPauseSince 的旧文件快速跳过。
+        File.SetLastWriteTimeUtc(mainFile, logUtc.UtcDateTime);
         Assert.True(LlogsScanner.HasManualPauseSince([_tempDir], logUtc.AddMinutes(-1)));
         Assert.False(LlogsScanner.HasManualPauseSince([_tempDir], logUtc.AddMinutes(5)));
     }
