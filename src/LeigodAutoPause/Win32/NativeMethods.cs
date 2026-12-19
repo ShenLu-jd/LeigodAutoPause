@@ -1,0 +1,257 @@
+using System.Runtime.InteropServices;
+
+namespace LeigodAutoPause.Win32;
+
+// 统一使用 unsafe 指针与 ExactSpelling=true，避免运行时反射封送并消除 Native AOT 警告。
+internal static unsafe class NativeMethods
+{
+    // ---- 控制台与标准句柄 ----
+    public const uint ATTACH_PARENT_PROCESS = 0xFFFFFFFF;
+    public const int STD_OUTPUT_HANDLE = -11;
+    public const int STD_ERROR_HANDLE = -12;
+    public const uint FILE_TYPE_DISK = 0x0001;
+    public const uint FILE_TYPE_PIPE = 0x0003;
+
+    // ---- Toolhelp 进程快照 ----
+    public const uint TH32CS_SNAPPROCESS = 0x00000002;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const int ERROR_NO_MORE_FILES = 18;
+    public static readonly nint INVALID_HANDLE_VALUE = -1;
+
+    // ---- 隐藏消息窗口、关机/休眠广播与守护控制消息 ----
+    public const uint WS_EX_TOOLWINDOW = 0x00000080;
+    public const uint WS_OVERLAPPED = 0x00000000;
+    public const uint WM_DESTROY = 0x0002;
+    public const uint WM_CLOSE = 0x0010;
+    public const uint WM_QUERYENDSESSION = 0x0011;
+    public const uint WM_ENDSESSION = 0x0016;
+    public const uint WM_POWERBROADCAST = 0x0218;
+    public const uint WM_APP = 0x8000;
+    // 自定义应用消息：预留给跨线程通知投递。
+    public const uint WM_APP_SHOW_NOTIFY = WM_APP + 2;
+    // 自定义应用消息：通知后台守护窗口停止消息循环并退出。
+    public const uint WM_APP_STOP_DAEMON = WM_APP + 3;
+
+    // 电源广播参数：即将进入睡眠/休眠。
+    public const nint PBT_APMSUSPEND = 0x0004;
+    // 电源广播参数：系统自动唤醒（无人工操作也触发，用于重置暂停去重标记）。
+    public const nint PBT_APMRESUMEAUTOMATIC = 0x0012;
+    // 电源广播参数：用户触发的从睡眠/休眠恢复。
+    public const nint PBT_APMRESUMESUSPEND = 0x0007;
+
+    // ---- 系统托盘临时气泡通知 ----
+    public const uint NIM_ADD = 0x00000000;
+    public const uint NIM_MODIFY = 0x00000001;
+    public const uint NIM_DELETE = 0x00000002;
+    public const uint NIF_MESSAGE = 0x00000001;
+    public const uint NIF_ICON = 0x00000002;
+    public const uint NIF_TIP = 0x00000004;
+    public const uint NIF_INFO = 0x00000010;
+    public const uint NIIF_INFO = 0x00000001;
+    public const uint NIIF_NOSOUND = 0x00000010;
+
+    public const int IDI_APPLICATION = 32512;
+
+    // ---- Windows DPAPI ----
+    // 禁止 DPAPI 在后台静默加解密期间弹出任何交互界面。
+    public const uint CRYPTPROTECT_UI_FORBIDDEN = 0x00000001;
+
+    public delegate nint WndProcDelegate(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    // Toolhelp 进程快照条目，szExeFile 为最大 MAX_PATH(260) 的 UTF-16 零终止进程文件名。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESSENTRY32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public nuint th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        public fixed char szExeFile[260];
+    }
+
+    // Win32 二维屏幕坐标点（像素）。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    // Win32 消息队列条目。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public nint hwnd;
+        public uint message;
+        public nuint wParam;
+        public nint lParam;
+        public uint time;
+        public POINT pt;
+        public uint lPrivate;
+    }
+
+    // 窗口类注册信息，lpfnWndProc 指向 Native AOT 非托管回调函数指针。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WNDCLASSEXW
+    {
+        public uint cbSize;
+        public uint style;
+        public delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nint> lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public nint hInstance;
+        public nint hIcon;
+        public nint hCursor;
+        public nint hbrBackground;
+        public char* lpszMenuName;
+        public char* lpszClassName;
+        public nint hIconSm;
+    }
+
+    // Shell_NotifyIconW 托盘与气泡通知数据结构；szTip/szInfo/szInfoTitle 长度均为固定 UTF-16 字符上限，uTimeoutOrVersion 单位为 ms。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NOTIFYICONDATAW
+    {
+        public uint cbSize;
+        public nint hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public nint hIcon;
+        public fixed char szTip[128];
+        public uint dwState;
+        public uint dwStateMask;
+        public fixed char szInfo[256];
+        public uint uTimeoutOrVersion;
+        public fixed char szInfoTitle[64];
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public nint hBalloonIcon;
+    }
+
+    // DPAPI 输入/输出字节缓冲区描述符，cbData 单位为字节，pbData 在输出端需通过 LocalFree 释放。
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DATA_BLOB
+    {
+        public uint cbData;
+        public byte* pbData;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool AttachConsole(uint dwProcessId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    public static extern uint GetFileType(nint hFile);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint GetModuleHandleW(char* lpModuleName);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool Process32FirstW(nint hSnapshot, PROCESSENTRY32W* lppe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool Process32NextW(nint hSnapshot, PROCESSENTRY32W* lppe);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CloseHandle(nint hObject);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint LocalFree(nint hMem);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern ushort RegisterClassExW(WNDCLASSEXW* lpwcx);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint CreateWindowExW(
+        uint dwExStyle,
+        char* lpClassName,
+        char* lpWindowName,
+        uint dwStyle,
+        int x,
+        int y,
+        int nWidth,
+        int nHeight,
+        nint hWndParent,
+        nint hMenu,
+        nint hInstance,
+        nint lpParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern nint DefWindowProcW(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern int GetMessageW(MSG* lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool TranslateMessage(MSG* lpMsg);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern nint DispatchMessageW(MSG* lpMsg);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern void PostQuitMessage(int nExitCode);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DestroyWindow(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool PostMessageW(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint FindWindowW(char* lpClassName, char* lpWindowName);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ShutdownBlockReasonCreate(nint hWnd, char* pwszReason);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool ShutdownBlockReasonDestroy(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint LoadIconW(nint hInstance, nint lpIconName);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool Shell_NotifyIconW(uint dwMessage, NOTIFYICONDATAW* lpData);
+
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CryptProtectData(
+        DATA_BLOB* pDataIn,
+        char* szDataDescr,
+        DATA_BLOB* pOptionalEntropy,
+        nint pvReserved,
+        nint pPromptStruct,
+        uint dwFlags,
+        DATA_BLOB* pDataOut);
+
+    [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool CryptUnprotectData(
+        DATA_BLOB* pDataIn,
+        char** ppszDataDescr,
+        DATA_BLOB* pOptionalEntropy,
+        nint pvReserved,
+        nint pPromptStruct,
+        uint dwFlags,
+        DATA_BLOB* pDataOut);
+}

@@ -1,0 +1,20 @@
+# Build outputs
+bin/
+obj/
+publish/
+dist/
+
+# IDE & user files
+.vs/
+.idea/
+*.user
+*.suo
+*.sln.docstates
+*.log
+
+# Local cloned reference repositories (not part of this project repo)
+references/
+
+# Local runtime artifacts
+token.dat
+config.local.json

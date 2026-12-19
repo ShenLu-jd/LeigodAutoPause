@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>leigod-pause</AssemblyName>
+    <RootNamespace>LeigodAutoPause</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
+    <Version>1.0.0</Version>
+    <Company>LeigodAutoPause</Company>
+    <Product>LeigodAutoPause</Product>
+    <Description>雷神加速器退出与关机自动暂停后台守护工具</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LeigodAutoPause.Tests" />
+  </ItemGroup>
+
+</Project>
