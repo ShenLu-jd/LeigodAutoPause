@@ -30,6 +30,8 @@ internal sealed class DaemonHost : IDisposable
     private readonly LeigodApiClient _api;
     // 滚动脱敏文件日志器。
     private readonly FileLogger _logger;
+    // 仅内存生效的测试开关：忽略本地 token.dat 与 llogs 中的 Token 提取（不改动磁盘文件），用于安全验收降级提醒链路。
+    private readonly bool _simulateNoToken;
     // 统一停止信号，用于协同退出监测循环与开机/唤醒恢复任务。
     private readonly CancellationTokenSource _cts = new();
     // 接收关机/休眠/唤醒广播与卸载停止信号的不可见顶层 Win32 窗口。
@@ -50,11 +52,13 @@ internal sealed class DaemonHost : IDisposable
     /// <summary>
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
     /// </summary>
-    public DaemonHost(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
+    /// <param name="simulateNoToken">为 true 时仅在内存中模拟无 Token 降级态，不读取也不修改 <c>token.dat</c>。</param>
+    public DaemonHost(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger, bool simulateNoToken = false)
     {
         _config = config;
         _tokenStore = tokenStore;
         _logger = logger;
+        _simulateNoToken = simulateNoToken;
         _sessionGuard = new SessionGuard();
         _api = new LeigodApiClient();
         _window = new ShutdownWindow(
@@ -78,9 +82,18 @@ internal sealed class DaemonHost : IDisposable
             return 0;
         }
 
-        // 第二阶段：预热本地 DPAPI 缓存 Token、定位雷神安装目录并先尝试从官方日志同步最新凭据。
-        _logger.Info($"守护进程启动（PID={Environment.ProcessId}，零入侵双日志模式）");
-        _cachedToken = _tokenStore.Load()?.Token;
+        // 第二阶段：定位雷神安装目录；非模拟模式下预热本地 DPAPI Token 并先尝试同步官方日志中的最新凭据。
+        if (_simulateNoToken)
+        {
+            _logger.Info($"守护进程启动（PID={Environment.ProcessId}，降级提醒模拟模式：忽略本地与日志 Token）");
+            _cachedToken = null;
+        }
+        else
+        {
+            _logger.Info($"守护进程启动（PID={Environment.ProcessId}，零入侵双日志模式）");
+            _cachedToken = _tokenStore.Load()?.Token;
+        }
+
         _leigodDir = LeigodLocator.Locate(_config.LeigodDir);
         _logger.Info($"雷神安装目录：{_leigodDir ?? "未发现"}");
 
@@ -455,6 +468,11 @@ internal sealed class DaemonHost : IDisposable
     /// </summary>
     private void TrySyncTokenFromLlogs(string reason)
     {
+        if (_simulateNoToken)
+        {
+            return;
+        }
+
         _lastTokenSyncUtc = DateTimeOffset.UtcNow;
         _leigodDir ??= LeigodLocator.Locate(_config.LeigodDir);
 
@@ -479,10 +497,10 @@ internal sealed class DaemonHost : IDisposable
         }
     }
 
-    // 返回当前可用且未被云端判定失效的 Token；无缓存或已失效时返回 null。
+    // 返回当前可用且未被云端判定失效的 Token；无缓存、已失效或处于模拟降级模式时返回 null。
     private string? GetUsableToken()
     {
-        if (_tokenMarkedExpired)
+        if (_simulateNoToken || _tokenMarkedExpired)
         {
             return null;
         }

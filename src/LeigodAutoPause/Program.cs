@@ -27,7 +27,8 @@ internal static class Program
         // 守护模式绝不附着控制台，确保开机自启与日常运行完全隐形。
         if (args.Length > 0 && string.Equals(args[0], "--daemon", StringComparison.OrdinalIgnoreCase))
         {
-            using var daemon = new DaemonHost(config, tokenStore, logger);
+            bool simulateNoToken = args.Skip(1).Any(a => string.Equals(a, "--simulate-no-token", StringComparison.OrdinalIgnoreCase));
+            using var daemon = new DaemonHost(config, tokenStore, logger, simulateNoToken);
             return daemon.Run();
         }
 
@@ -49,6 +50,8 @@ internal static class Program
             "pause" => RunPauseAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
             "config" => RunConfig(rest, config),
             "doctor" => RunDoctor(config, tokenStore, logger),
+            "logs" => RunLogs(rest, logger),
+            "test-notify" => RunTestNotify(rest, logger),
             "stop" => RunStop(),
             "uninstall-cleanup" => RunUninstallCleanup(),
             _ => UnknownCommand(cmd)
@@ -65,12 +68,14 @@ internal static class Program
         Console.WriteLine("LeigodAutoPause v1.1.0 — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
         Console.WriteLine();
         Console.WriteLine("用法:");
-        Console.WriteLine("  leigod-pause --daemon              启动后台隐形守护进程");
+        Console.WriteLine("  leigod-pause --daemon [--simulate-no-token]  启动后台隐形守护（可纯内存模拟无 Token）");
         Console.WriteLine("  leigod-pause status                查看守护、雷神、日志源、会话与 Token 状态");
         Console.WriteLine("  leigod-pause sync                  立即从雷神官方 llogs 只读提取并加密保存 Token");
         Console.WriteLine("  leigod-pause pause                 立即调用云端接口执行暂停");
+        Console.WriteLine("  leigod-pause logs [行数]           查看 app.log 路径与最近 N 行日志（默认 30 行）");
+        Console.WriteLine("  leigod-pause test-notify [warn]    立即弹出一条带系统提示音的测试气泡通知");
         Console.WriteLine("  leigod-pause config [选项]         查看或修改配置项");
-        Console.WriteLine("    --notify on|off                  真实暂停成功时是否弹静音通知");
+        Console.WriteLine("    --notify on|off                  真实暂停成功时是否弹提示音通知");
         Console.WriteLine("    --fallback-reminder on|off       无 Token 降级态是否启用忘关强提醒");
         Console.WriteLine("    --shutdown-warn on|off           无 Token 关机时是否短暂提示（3.5 秒）");
         Console.WriteLine("    --pause-on-exit on|off           雷神退出时是否自动暂停/提醒");
@@ -276,6 +281,70 @@ internal static class Program
         Console.WriteLine($"[INFO] Token 加密盘 : {(File.Exists(tokenStore.FilePath) ? "存在" : "尚无")} ({tokenStore.FilePath})");
         Console.WriteLine($"[INFO] 会话状态文件 : {(File.Exists(sessionGuard.FilePath) ? "存在" : "尚无")} ({sessionGuard.FilePath})");
         Console.WriteLine($"[INFO] 日志文件路径 : {logger.LogPath}");
+        return 0;
+    }
+
+    /// <summary>
+    /// 在终端直接输出 <c>app.log</c> 完整路径与最近 N 行内容（限幅 1–200 行，默认 30 行）。
+    /// </summary>
+    private static int RunLogs(string[] args, FileLogger logger)
+    {
+        int linesToShow = 30;
+        if (args.Length > 0 && int.TryParse(args[0], out int parsed))
+        {
+            linesToShow = Math.Clamp(parsed, 1, 200);
+        }
+
+        Console.WriteLine($"日志文件路径：{logger.LogPath}");
+        if (!File.Exists(logger.LogPath))
+        {
+            Console.WriteLine("当前尚无运行日志。");
+            return 0;
+        }
+
+        try
+        {
+            string[] allLines = File.ReadAllLines(logger.LogPath);
+            int start = Math.Max(0, allLines.Length - linesToShow);
+            Console.WriteLine($"--- 最近 {allLines.Length - start} 行 ---");
+            for (int i = start; i < allLines.Length; i++)
+            {
+                Console.WriteLine(allLines[i]);
+            }
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"读取日志失败：{ex.Message}");
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// 弹出一条带系统提示音的测试气泡通知（传入 <c>warn</c> 时演示降级警告样式），并保持临时窗口 6.5 秒供系统完整渲染。
+    /// </summary>
+    private static int RunTestNotify(string[] args, FileLogger logger)
+    {
+        bool isWarning = args.Length > 0 && string.Equals(args[0], "warn", StringComparison.OrdinalIgnoreCase);
+        using var window = new ShutdownWindow(
+            _ => ShutdownReaction.AllowImmediate,
+            () => { },
+            () => { },
+            logger);
+
+        window.Start();
+        if (isWarning)
+        {
+            window.ShowNotification("⚠ 测试警告提醒", "这是一条带系统提示音的降级警告测试通知", isWarning: true);
+        }
+        else
+        {
+            window.ShowNotification("雷神已自动暂停（测试）", "这是一条带系统提示音的普通暂停测试通知");
+        }
+
+        Console.WriteLine($"已弹出{(isWarning ? "警告" : "普通")}测试通知，等待 6.5 秒以便完整播放提示音与气泡...");
+        // 气泡依托隐藏窗口句柄存在，过早销毁会导致系统直接撤下尚未播完的通知。
+        Thread.Sleep(6500);
         return 0;
     }
 

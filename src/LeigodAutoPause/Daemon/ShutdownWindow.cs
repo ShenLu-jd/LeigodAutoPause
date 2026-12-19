@@ -257,9 +257,11 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                     else if ((nint)wParam == NativeMethods.PBT_APMRESUMEAUTOMATIC ||
                              (nint)wParam == NativeMethods.PBT_APMRESUMESUSPEND)
                     {
-                        // 系统从睡眠/休眠恢复后重置去重标记，并在后台线程异步执行补停或强提醒。
-                        Interlocked.Exchange(ref self._sessionPauseDone, 0);
-                        self._logger.Info("系统已从睡眠/休眠恢复，已重置暂停触发标记");
+                        // 系统唤醒时会先后发送 AUTOMATIC 与 RESUMESUSPEND，仅在标记由 1 复位为 0 时记一次日志避免刷屏。
+                        if (Interlocked.Exchange(ref self._sessionPauseDone, 0) != 0)
+                        {
+                            self._logger.Info("系统已从睡眠/休眠恢复，已重置暂停触发标记");
+                        }
                         _ = Task.Run(() =>
                         {
                             try

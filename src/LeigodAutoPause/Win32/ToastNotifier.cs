@@ -9,7 +9,7 @@ internal static class ToastNotifier
 
     /// <summary>
     /// 使用临时隐藏托盘图标弹出一条 Windows 系统气泡通知，并在展示结束后自动移除图标，保证日常托盘完全干净。
-    /// 普通通知静音且约 5.5 秒后清除；<paramref name="isWarning"/> 为 true 时使用警告图标与提示音并延长展示至约 12 秒。
+    /// 普通通知与警告通知均播放 Windows 系统提示音；普通通知展示约 5.5 秒后清除，警告通知（<paramref name="isWarning"/> 为 true）使用警告图标并延长至约 12 秒。
     /// </summary>
     public static unsafe void ShowTransientBalloon(nint ownerHwnd, string title, string message, bool isWarning = false)
     {
@@ -27,7 +27,7 @@ internal static class ToastNotifier
             hIcon = NativeMethods.LoadIconW(0, NativeMethods.IDI_APPLICATION),
             dwInfoFlags = isWarning
                 ? NativeMethods.NIIF_WARNING
-                : NativeMethods.NIIF_INFO | NativeMethods.NIIF_NOSOUND,
+                : NativeMethods.NIIF_INFO,
             uTimeoutOrVersion = isWarning ? 10000u : 4000u
         };
 
