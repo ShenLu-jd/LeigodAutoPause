@@ -66,6 +66,9 @@ internal static unsafe class NativeMethods
     public const uint NIIF_NOSOUND = 0x00000010;
 
     public const int IDI_APPLICATION = 32512;
+    // LoadImageW 图标资源类型与共享句柄标志（共享图标无需手动 DestroyIcon）。
+    public const uint IMAGE_ICON = 1;
+    public const uint LR_SHARED = 0x00008000;
 
     // ---- Windows DPAPI ----
     // 禁止 DPAPI 在后台静默加解密期间弹出任何交互界面。
@@ -202,6 +205,13 @@ internal static unsafe class NativeMethods
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern nint LocalFree(nint hMem);
 
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    public static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetProcessWorkingSetSize(nint hProcess, nint dwMinimumWorkingSetSize, nint dwMaximumWorkingSetSize);
+
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern ushort RegisterClassExW(WNDCLASSEXW* lpwcx);
 
@@ -272,6 +282,9 @@ internal static unsafe class NativeMethods
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern nint LoadIconW(nint hInstance, nint lpIconName);
 
+    [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint LoadImageW(nint hInst, nint name, uint type, int cx, int cy, uint fuLoad);
+
     [DllImport("shell32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool Shell_NotifyIconW(uint dwMessage, NOTIFYICONDATAW* lpData);
@@ -286,6 +299,21 @@ internal static unsafe class NativeMethods
     [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool WTSUnRegisterSessionNotification(nint hWnd);
+
+    /// <summary>
+    /// 通知 Windows 温和收缩当前进程的冷物理工作集（参数均为 -1），不丢弃任何业务状态，仅释放已不再频繁访问的冷页。
+    /// </summary>
+    public static void TrimCurrentProcessWorkingSet()
+    {
+        try
+        {
+            _ = SetProcessWorkingSetSize(GetCurrentProcess(), -1, -1);
+        }
+        catch
+        {
+            // 工作集裁剪属于纯优化行为，失败不影响守护正常运行。
+        }
+    }
 
     /// <summary>
     /// 检测当前前台是否处于独占全屏 Direct3D 模式（<see cref="QUNS_RUNNING_D3D_FULL_SCREEN"/>），

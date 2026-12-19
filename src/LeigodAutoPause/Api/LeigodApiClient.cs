@@ -113,24 +113,61 @@ internal sealed class LeigodApiClient : IDisposable
     private const string CommonQuery = "?os_type=4&region_code=1&src_channel=guanwang&lang=zh_CN";
     // 接口域名故障切换顺序：主域名在前，镜像备用域名在后。
     private readonly string[] _hosts;
-    // 底层 HTTP 客户端实例；单主机超时由各请求独立 CancellationTokenSource 控制。
-    private readonly HttpClient _http;
+    // 外部注入的自定义处理器（仅单元测试使用）；为 null 时按需懒创建 SocketsHttpHandler。
+    private readonly HttpMessageHandler? _externalHandler;
+    // 保护懒加载 _http 创建与释放的互斥锁。
+    private readonly object _httpGate = new();
+    // 懒加载的底层 HTTP 客户端实例；首次发起真实网络请求时才初始化，避免空闲常驻网络栈内存。
+    private HttpClient? _http;
     // 是否由本实例创建并负责在 Dispose 时释放 _http（测试注入外部 handler 时为 false）。
     private readonly bool _ownsHttp;
 
     /// <summary>
-    /// 初始化雷神云端 API 客户端；可传入自定义 <see cref="HttpMessageHandler"/> 与主机列表用于单元测试。
+    /// 初始化雷神云端 API 客户端；仅记录配置而不提前创建 <see cref="HttpClient"/>，可传入自定义处理器用于单元测试。
     /// </summary>
     public LeigodApiClient(HttpMessageHandler? handler = null, string[]? hosts = null)
     {
         _hosts = hosts ?? ["https://webapi.leigod.com", "https://webapi.nn.com"];
+        _externalHandler = handler;
         _ownsHttp = handler is null;
-        _http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        // 禁用 HttpClient 全局超时，改为由各域名独立的 CancellationTokenSource 精确控制单主机超时。
-        _http.Timeout = Timeout.InfiniteTimeSpan;
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        _http.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+    }
+
+    /// <summary>
+    /// 线程安全地懒创建并返回内部 <see cref="HttpClient"/>；空闲连接超时收缩至 30 秒以减少驻留开销。
+    /// </summary>
+    private HttpClient GetOrCreateHttpClient()
+    {
+        lock (_httpGate)
+        {
+            if (_http is not null)
+            {
+                return _http;
+            }
+
+            HttpClient client;
+            if (_externalHandler is null)
+            {
+                SocketsHttpHandler socketsHandler = new()
+                {
+                    // 缩短空闲连接保活时间，避免低频守护长期驻留 TLS/DNS 连接池资源。
+                    PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                    PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30)
+                };
+                client = new HttpClient(socketsHandler, disposeHandler: true);
+            }
+            else
+            {
+                client = new HttpClient(_externalHandler, disposeHandler: false);
+            }
+
+            // 禁用 HttpClient 全局超时，改为由各域名独立的 CancellationTokenSource 精确控制单主机超时。
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            client.DefaultRequestHeaders.UserAgent.ParseAdd(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+            client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            _http = client;
+            return client;
+        }
     }
 
     /// <summary>
@@ -158,11 +195,12 @@ internal sealed class LeigodApiClient : IDisposable
         {
             try
             {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(perHostTimeout);
 
-                using var req = CreateRequest(host + "/api/user/pause" + CommonQuery, payload);
-                using HttpResponseMessage resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+                HttpClient http = GetOrCreateHttpClient();
+                using HttpRequestMessage req = CreateRequest(host + "/api/user/pause" + CommonQuery, payload);
+                using HttpResponseMessage resp = await http.SendAsync(req, cts.Token).ConfigureAwait(false);
                 string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
 
                 // HTTP 418 或 CloudWAF 拦截页面代表当前域名触发风控，立即切换备用域名重试。
@@ -238,11 +276,12 @@ internal sealed class LeigodApiClient : IDisposable
         {
             try
             {
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 cts.CancelAfter(perHostTimeout);
 
-                using var req = CreateRequest(host + "/api/user/info" + CommonQuery, payload);
-                using HttpResponseMessage resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+                HttpClient http = GetOrCreateHttpClient();
+                using HttpRequestMessage req = CreateRequest(host + "/api/user/info" + CommonQuery, payload);
+                using HttpResponseMessage resp = await http.SendAsync(req, cts.Token).ConfigureAwait(false);
                 string body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
 
                 // HTTP 418 或 CloudWAF 拦截页面代表当前域名触发风控，立即切换备用域名重试。
@@ -306,13 +345,20 @@ internal sealed class LeigodApiClient : IDisposable
     }
 
     /// <summary>
-    /// 仅在客户端自行创建内部 <see cref="HttpClient"/> 时释放它；外部注入 handler 时保留调用方生命周期。
+    /// 仅在客户端已实际懒创建且自行拥有内部 <see cref="HttpClient"/> 时释放它；外部注入 handler 时保留调用方生命周期。
     /// </summary>
     public void Dispose()
     {
-        if (_ownsHttp)
+        HttpClient? toDispose = null;
+        lock (_httpGate)
         {
-            _http.Dispose();
+            if (_ownsHttp && _http is not null)
+            {
+                toDispose = _http;
+                _http = null;
+            }
         }
+
+        toDispose?.Dispose();
     }
 }

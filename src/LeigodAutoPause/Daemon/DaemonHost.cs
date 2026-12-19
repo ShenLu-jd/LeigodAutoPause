@@ -19,6 +19,8 @@ internal sealed class DaemonHost : IDisposable
     private static readonly TimeSpan TokenRefreshInterval = TimeSpan.FromSeconds(30);
     // 雷神运行期间定期重扫多平台游戏安装库的间隔时间（兼顾新装游戏发现与低开销）。
     private static readonly TimeSpan GameCatalogRefreshInterval = TimeSpan.FromMinutes(10);
+    // 游戏监控处于空闲态（未检测到游戏）时的检测间隔：降频至 4 秒降低后台 CPU 唤醒；游戏中与宽限倒计时期间仍保持 2 秒。
+    private static readonly TimeSpan IdleGameWatchInterval = TimeSpan.FromSeconds(4);
     // 降级态检查 main-*.log 中近期手动暂停记录时的最大回溯窗口。
     private static readonly TimeSpan ManualPauseLookback = TimeSpan.FromMinutes(5);
 
@@ -61,6 +63,22 @@ internal sealed class DaemonHost : IDisposable
     private GameLibraryCatalog? _gameCatalog;
     // 上一轮日志输出的游戏监控状态阶段，用于仅在阶段切换时记录简洁日志。
     private GameWatchPhase _lastLoggedGamePhase = GameWatchPhase.Idle;
+    // 启动时预构建的用户忽略进程名集合，避免监测循环每轮重复分配 HashSet。
+    private readonly HashSet<string> _userIgnoredExeSet;
+    // 启动时预构建的用户自定义游戏白名单集合，避免监测循环每轮重复分配 HashSet。
+    private readonly HashSet<string> _userCustomExeSet;
+    // 跨轮次复用的 PID -> 镜像路径缓存，大幅减少 OpenProcess 与托管字符串分配。
+    private readonly Dictionary<uint, ProcessPathCacheEntry> _processPathCache = new();
+    // 单次快照扫描期间复用的存活候选 PID 集合（用于剔除已退出 PID）。
+    private readonly HashSet<uint> _reusableSeenPids = new();
+    // 单次游戏检测期间复用的可见顶层窗口 PID 集合。
+    private readonly HashSet<uint> _reusableVisiblePids = new();
+    // 单次快照扫描期间复用的候选进程输出列表。
+    private readonly List<RunningProcessInfo> _reusableCandidates = new();
+    // 最近一次执行游戏进程检测的 UTC 时间（用于空闲态 4 秒自适应降频）。
+    private DateTimeOffset _lastGameWatchUtc = DateTimeOffset.MinValue;
+    // 标记启动冷路径完成后是否已执行过一次工作集收缩。
+    private bool _initialMemoryTrimmed;
 
     /// <summary>
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
@@ -81,6 +99,8 @@ internal sealed class DaemonHost : IDisposable
         _notifyOnStart = notifyOnStart;
         _sessionGuard = new SessionGuard();
         _api = new LeigodApiClient();
+        _userIgnoredExeSet = GameProcessDetector.BuildNormalizedExeSet(config.IgnoredProcesses);
+        _userCustomExeSet = GameProcessDetector.BuildNormalizedExeSet(config.CustomGameProcesses);
         _window = new ShutdownWindow(
             OnSystemSuspendOrShutdown,
             () => _ = RecoverPendingSessionAsync("resume", _cts.Token),
@@ -148,8 +168,8 @@ internal sealed class DaemonHost : IDisposable
     }
 
     /// <summary>
-    /// 每 2 秒轮询一次 <c>leigod.exe</c> 存活状态：
-    /// 启动或恢复运行时标记会话活跃并立即同步日志 Token；由运行转为退出时触发自动暂停或降级提醒。
+    /// 每 2 秒通过单次进程快照轮询 <c>leigod.exe</c> 存活状态与按需游戏候选进程：
+    /// 启动或恢复运行时标记会话活跃并立即同步日志 Token；空闲态游戏检测自动降频至 4 秒；由运行转为退出时触发自动暂停或降级提醒。
     /// </summary>
     private void MonitorLoop(CancellationToken ct)
     {
@@ -169,16 +189,29 @@ internal sealed class DaemonHost : IDisposable
                 break;
             }
 
-            bool isRunning = ProcessSnapshot.IsProcessRunning("leigod.exe");
+            DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+            bool needGameScan = wasRunning &&
+                _config.WatchGameExit &&
+                (_gameWatch.Phase != GameWatchPhase.Idle || (nowUtc - _lastGameWatchUtc) >= IdleGameWatchInterval);
+
+            // 单次 Toolhelp 快照同时判断雷神存活与采集已预过滤的候选游戏进程，避免每轮双快照与盲查 OpenProcess。
+            bool isRunning = ProcessSnapshot.ScanProcesses(
+                "leigod.exe",
+                needGameScan,
+                ShouldSkipGameCandidate,
+                _processPathCache,
+                _reusableSeenPids,
+                _reusableCandidates);
 
             if (isRunning && !wasRunning)
             {
                 _logger.Info("检测到 leigod.exe 启动");
-                _sessionGuard.MarkLeigodRunning(DateTimeOffset.UtcNow);
-                // 雷神刚启动时立即重置同步计时，等待下轮或几秒后刷新到最新登录 Token。
+                _sessionGuard.MarkLeigodRunning(nowUtc);
+                // 雷神刚启动时立即重置同步与游戏检测计时，及时刷新最新登录 Token。
                 _lastTokenSyncUtc = DateTimeOffset.MinValue;
+                _lastGameWatchUtc = DateTimeOffset.MinValue;
             }
-            else if (isRunning && (DateTimeOffset.UtcNow - _lastTokenSyncUtc) >= TokenRefreshInterval)
+            else if (isRunning && (nowUtc - _lastTokenSyncUtc) >= TokenRefreshInterval)
             {
                 TrySyncTokenFromLlogs("periodic");
             }
@@ -188,14 +221,32 @@ internal sealed class DaemonHost : IDisposable
                 HandleLeigodExit(ct);
             }
 
-        if (isRunning && _config.WatchGameExit)
+            if (isRunning && _config.WatchGameExit)
             {
-                StepGameWatch(DateTimeOffset.UtcNow);
+                if (needGameScan)
+                {
+                    _lastGameWatchUtc = nowUtc;
+                    StepGameWatch(nowUtc, _reusableCandidates);
+                }
             }
-            else if (!isRunning && _gameWatch.Phase != GameWatchPhase.Idle)
+            else
             {
-                _gameWatch.Reset();
-                _lastLoggedGamePhase = GameWatchPhase.Idle;
+                if (_processPathCache.Count > 0)
+                {
+                    _processPathCache.Clear();
+                }
+
+                if (_gameWatch.Phase != GameWatchPhase.Idle)
+                {
+                    _gameWatch.Reset();
+                    _lastLoggedGamePhase = GameWatchPhase.Idle;
+                }
+            }
+
+            if (!_initialMemoryTrimmed)
+            {
+                _initialMemoryTrimmed = true;
+                TrimWorkingSetAfterColdWork();
             }
 
             if (_deferredReminderWaitingUnlock && !IsDesktopLockedOrAbsent())
@@ -509,32 +560,39 @@ internal sealed class DaemonHost : IDisposable
     }
 
     /// <summary>
-    /// 推进一次二期游戏退出监控：定期刷新游戏库目录快照，检测活跃游戏进程，
+    /// 推进一次二期游戏退出监控：按周期刷新游戏库目录快照，复用已预过滤的候选进程列表检测活跃游戏，
     /// 并在宽限倒计时归零时按“主路径幂等暂停 / 无 Token 降级提醒”执行处理。
     /// </summary>
-    private void StepGameWatch(DateTimeOffset nowUtc)
+    private void StepGameWatch(DateTimeOffset nowUtc, IReadOnlyList<RunningProcessInfo> candidateProcesses)
     {
         try
         {
+            bool catalogRefreshed = false;
             if (_gameCatalog is null || (nowUtc - _gameCatalog.ScannedAtUtc) >= GameCatalogRefreshInterval)
             {
                 _gameCatalog = GameLibraryScanner.Scan(_config);
+                catalogRefreshed = true;
                 _logger.Info($"已刷新游戏安装库快照：目录={_gameCatalog.Directories.Count}，已知主进程={_gameCatalog.KnownMainExeNames.Count}");
             }
 
-            List<RunningProcessInfo> processes = ProcessSnapshot.EnumerateProcesses(includeFullPath: true);
-            HashSet<uint>? visiblePids = _config.DetectLocalGamesHeuristically
-                ? ProcessSnapshot.GetVisibleWindowProcessIds()
-                : null;
+            HashSet<uint>? visiblePids = null;
+            if (_config.DetectLocalGamesHeuristically)
+            {
+                ProcessSnapshot.FillVisibleWindowProcessIds(_reusableVisiblePids);
+                visiblePids = _reusableVisiblePids;
+            }
+
             uint? fullscreenD3dPid = _config.DetectLocalGamesHeuristically
                 ? NativeMethods.TryGetExclusiveFullscreenD3dPid()
                 : null;
             List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(
-                processes,
+                candidateProcesses,
                 _gameCatalog,
                 _config,
                 visiblePids,
-                fullscreenD3dPid);
+                fullscreenD3dPid,
+                _userIgnoredExeSet,
+                _userCustomExeSet);
 
             int graceSec = Math.Clamp(_config.GameExitGraceSeconds, 30, 1800);
             TimeSpan graceDuration = TimeSpan.FromSeconds(graceSec);
@@ -562,11 +620,27 @@ internal sealed class DaemonHost : IDisposable
                 _lastLoggedGamePhase = GameWatchPhase.Idle;
                 HandleGameExitAutoPause(tick.SummaryGameName, graceSec, nowUtc);
             }
+
+            if (catalogRefreshed)
+            {
+                TrimWorkingSetAfterColdWork();
+            }
         }
         catch (Exception ex)
         {
             _logger.Warn($"[game-watch] 轮询异常：{ex.Message}");
         }
+    }
+
+    // 零分配预过滤回调：在调用 OpenProcess 之前直接排除系统进程与黑白名单无关进程。
+    private bool ShouldSkipGameCandidate(ReadOnlySpan<char> exeNameSpan) =>
+        GameProcessDetector.ShouldSkipProcessName(exeNameSpan, _userIgnoredExeSet, _userCustomExeSet);
+
+    // 在启动初始化或 10 分钟低频全盘扫描结束后温和回收冷内存页，降低任务管理器常驻工作集。
+    private static void TrimWorkingSetAfterColdWork()
+    {
+        GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        NativeMethods.TrimCurrentProcessWorkingSet();
     }
 
     /// <summary>

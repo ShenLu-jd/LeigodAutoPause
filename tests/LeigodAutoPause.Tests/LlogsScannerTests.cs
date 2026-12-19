@@ -135,6 +135,71 @@ public sealed class LlogsScannerTests : IDisposable
         Assert.Contains("****", maskedJson);
     }
 
+    /// <summary>
+    /// 验证超过 130 KB（跨越多个 64 KiB 倒序分块）的日志文件，仍能准确提取跨块行与尾部的最新 Token。
+    /// </summary>
+    [Fact]
+    public void ExtractLatestToken_AcrossMultiple64KbChunks_ParsesLatestAndBoundaryLine()
+    {
+        LlogsScanner.ClearCacheForTests();
+        const string earlyToken = "EarlyChunkToken_1111111111";
+        const string boundaryToken = "BoundaryChunkToken_222222222";
+        string httpFile = Path.Combine(_tempDir, "http-2026-12-19.log");
+
+        StringBuilder sb = new(160 * 1024);
+        sb.Append($"[1][2026-12-19 10:00:00.000] [info] \"https://api1.leigod.com/a?account_token={earlyToken}\"\n");
+        // 填充约 70 KiB 噪音行，再写入目标行，随后再填充约 65 KiB 噪音行，确保目标行位于 64 KiB 块边界附近。
+        string noiseLine = $"[2][2026-12-19 10:01:00.000] [info] {new string('x', 200)}\n";
+        for (int i = 0; i < 300; i++)
+        {
+            sb.Append(noiseLine);
+        }
+
+        sb.Append($"[3][2026-12-19 10:02:00.000] [info] \"https://api1.leigod.com/b?account_token={boundaryToken}&pad={new string('z', 256)}\"\n");
+        for (int i = 0; i < 290; i++)
+        {
+            sb.Append(noiseLine);
+        }
+
+        File.WriteAllText(httpFile, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+
+        LogTokenHit? hit = LlogsScanner.ExtractLatestToken([_tempDir]);
+
+        Assert.NotNull(hit);
+        Assert.Equal(boundaryToken, hit.Token);
+        Assert.Equal("llogs:http", hit.Source);
+    }
+
+    /// <summary>
+    /// 验证日志文件追加新 Token 后，元数据缓存（长度 + 修改时间）会自动失效并提取到最新值。
+    /// </summary>
+    [Fact]
+    public void ExtractLatestToken_InvalidatesMetadataCacheOnAppend()
+    {
+        LlogsScanner.ClearCacheForTests();
+        const string firstToken = "FirstCachedToken_1234567890";
+        const string secondToken = "SecondFreshToken_9876543210";
+        string httpFile = Path.Combine(_tempDir, "http-2026-12-19.log");
+
+        File.WriteAllText(
+            httpFile,
+            $"[10][2026-12-19 11:00:00.000] [info] \"https://api1.leigod.com/a?account_token={firstToken}\"\n",
+            Encoding.UTF8);
+
+        LogTokenHit? hit1 = LlogsScanner.ExtractLatestToken([_tempDir]);
+        Assert.NotNull(hit1);
+        Assert.Equal(firstToken, hit1.Token);
+
+        File.AppendAllText(
+            httpFile,
+            $"[10][2026-12-19 11:05:00.000] [info] \"https://api1.leigod.com/a?account_token={secondToken}\"\n",
+            Encoding.UTF8);
+
+        LogTokenHit? hit2 = LlogsScanner.ExtractLatestToken([_tempDir]);
+        Assert.NotNull(hit2);
+        Assert.Equal(secondToken, hit2.Token);
+    }
+
     public void Dispose()
     {
         try

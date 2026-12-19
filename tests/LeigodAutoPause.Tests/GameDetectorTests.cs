@@ -293,6 +293,24 @@ public sealed class GameDetectorTests : IDisposable
         Assert.Empty(browserIgnored);
     }
 
+    /// <summary>
+    /// 验证零分配进程名预过滤器正确跳过系统常驻进程与内置黑名单，同时放行用户显式白名单与真实游戏进程。
+    /// </summary>
+    [Fact]
+    public void ShouldSkipProcessName_SkipsSystemAndRespectsUserOverrides()
+    {
+        HashSet<string> userIgnored = GameProcessDetector.BuildNormalizedExeSet(["myignored.exe"]);
+        HashSet<string> userCustom = GameProcessDetector.BuildNormalizedExeSet(["svchost.exe", "indiegame.exe"]);
+
+        Assert.True(GameProcessDetector.ShouldSkipProcessName("csrss.exe".AsSpan(), userIgnored, userCustom));
+        Assert.True(GameProcessDetector.ShouldSkipProcessName("msedgewebview2.exe".AsSpan(), userIgnored, userCustom));
+        Assert.True(GameProcessDetector.ShouldSkipProcessName("myignored.exe".AsSpan(), userIgnored, userCustom));
+        Assert.True(GameProcessDetector.ShouldSkipProcessName("CrashReportClient.exe".AsSpan(), userIgnored, userCustom));
+        Assert.False(GameProcessDetector.ShouldSkipProcessName("svchost.exe".AsSpan(), userIgnored, userCustom));
+        Assert.False(GameProcessDetector.ShouldSkipProcessName("indiegame.exe".AsSpan(), userIgnored, userCustom));
+        Assert.False(GameProcessDetector.ShouldSkipProcessName("BigWalk.exe".AsSpan(), userIgnored, userCustom));
+    }
+
     public void Dispose()
     {
         try

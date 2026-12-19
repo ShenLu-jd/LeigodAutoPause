@@ -11,6 +11,18 @@ namespace LeigodAutoPause.Win32;
 /// <param name="FullPath">进程镜像完整绝对路径；受权限或反作弊保护无法打开句柄时为 null。</param>
 internal readonly record struct RunningProcessInfo(uint ProcessId, string ExeName, string? FullPath);
 
+/// <summary>
+/// 进程 PID 对应的镜像路径缓存项；配合进程名校验防止 PID 被操作系统复用后误命中旧路径。
+/// </summary>
+/// <param name="ExeName">上次缓存时的可执行文件名。</param>
+/// <param name="FullPath">完整镜像路径；受权限或反作弊保护无法打开句柄时缓存为 null，避免每轮重试 OpenProcess。</param>
+internal readonly record struct ProcessPathCacheEntry(string ExeName, string? FullPath);
+
+/// <summary>
+/// 面向栈上 <see cref="ReadOnlySpan{T}"/> 进程名的零分配预过滤委托（用于跳过无需查询路径的系统与黑名单进程）。
+/// </summary>
+internal delegate bool ProcessSpanPredicate(ReadOnlySpan<char> exeNameSpan);
+
 // 采用 Win32 Toolhelp 快照而非 Process.GetProcesses() 或 WMI，避免全量托管对象分配与 AOT 反射开销。
 internal static unsafe class ProcessSnapshot
 {
@@ -117,27 +129,156 @@ internal static unsafe class ProcessSnapshot
     }
 
     /// <summary>
+    /// 单次 Toolhelp 快照同时完成目标进程（如 <c>leigod.exe</c>）存活探测与可选的游戏候选进程采集：
+    /// 先以零分配 <paramref name="shouldSkipCandidate"/> 过滤系统及黑名单进程，再复用 <paramref name="pathCache"/> 跳过未变动的 PID 路径查询。
+    /// 返回目标进程是否正在运行；快照获取失败时保守返回 false。
+    /// </summary>
+    public static bool ScanProcesses(
+        string targetExeName,
+        bool collectCandidates,
+        ProcessSpanPredicate? shouldSkipCandidate,
+        Dictionary<uint, ProcessPathCacheEntry>? pathCache,
+        HashSet<uint>? seenPidsBuffer,
+        List<RunningProcessInfo>? outputCandidates)
+    {
+        if (collectCandidates)
+        {
+            outputCandidates?.Clear();
+            seenPidsBuffer?.Clear();
+        }
+
+        nint snap = NativeMethods.CreateToolhelp32Snapshot(NativeMethods.TH32CS_SNAPPROCESS, 0);
+        if (snap == NativeMethods.INVALID_HANDLE_VALUE || snap == 0)
+        {
+            return false;
+        }
+
+        bool targetFound = false;
+        try
+        {
+            NativeMethods.PROCESSENTRY32W entry = new()
+            {
+                dwSize = (uint)Marshal.SizeOf<NativeMethods.PROCESSENTRY32W>()
+            };
+
+            if (!NativeMethods.Process32FirstW(snap, &entry))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<char> targetSpan = targetExeName.AsSpan();
+            do
+            {
+                ReadOnlySpan<char> nameSpan = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(entry.szExeFile);
+                if (nameSpan.IsEmpty)
+                {
+                    continue;
+                }
+
+                if (!targetFound && nameSpan.Equals(targetSpan, StringComparison.OrdinalIgnoreCase))
+                {
+                    targetFound = true;
+                    // 若调用方无需采集候选进程，命中目标后立即提前退出快照遍历。
+                    if (!collectCandidates)
+                    {
+                        return true;
+                    }
+                }
+
+                if (!collectCandidates || outputCandidates is null)
+                {
+                    continue;
+                }
+
+                // 第一道筛选：在分配托管 string 与调用 OpenProcess 之前直接跳过系统/黑名单进程。
+                if (shouldSkipCandidate is not null && shouldSkipCandidate(nameSpan))
+                {
+                    continue;
+                }
+
+                uint pid = entry.th32ProcessID;
+                seenPidsBuffer?.Add(pid);
+
+                // 第二道复用：PID 与进程名均未变化时直接复用缓存的托管字符串与镜像路径，零 OpenProcess 开销。
+                if (pathCache is not null &&
+                    pathCache.TryGetValue(pid, out ProcessPathCacheEntry cached) &&
+                    nameSpan.Equals(cached.ExeName.AsSpan(), StringComparison.OrdinalIgnoreCase))
+                {
+                    outputCandidates.Add(new RunningProcessInfo(pid, cached.ExeName, cached.FullPath));
+                    continue;
+                }
+
+                string exeName = new(nameSpan);
+                string? fullPath = pid > 4 ? TryQueryProcessFullPath(pid) : null;
+                if (pathCache is not null)
+                {
+                    pathCache[pid] = new ProcessPathCacheEntry(exeName, fullPath);
+                }
+
+                outputCandidates.Add(new RunningProcessInfo(pid, exeName, fullPath));
+            }
+            while (NativeMethods.Process32NextW(snap, &entry));
+        }
+        finally
+        {
+            NativeMethods.CloseHandle(snap);
+        }
+
+        // 清理已退出进程遗留在缓存中的 PID，避免长时间运行后字典持续增长。
+        if (collectCandidates && pathCache is not null && seenPidsBuffer is not null && pathCache.Count > seenPidsBuffer.Count)
+        {
+            List<uint>? stalePids = null;
+            foreach (uint cachedPid in pathCache.Keys)
+            {
+                if (!seenPidsBuffer.Contains(cachedPid))
+                {
+                    stalePids ??= new List<uint>();
+                    stalePids.Add(cachedPid);
+                }
+            }
+
+            if (stalePids is not null)
+            {
+                foreach (uint stalePid in stalePids)
+                {
+                    _ = pathCache.Remove(stalePid);
+                }
+            }
+        }
+
+        return targetFound;
+    }
+
+    /// <summary>
     /// 枚举当前所有拥有可见顶层窗口的进程 PID 集合（过滤系统伪进程 PID &lt;= 4）。
     /// 用于本地游戏引擎指纹识别时排除纯后台守护/服务进程。
     /// </summary>
     public static HashSet<uint> GetVisibleWindowProcessIds()
     {
         HashSet<uint> pids = new();
-        _enumVisiblePids = pids;
+        FillVisibleWindowProcessIds(pids);
+        return pids;
+    }
+
+    /// <summary>
+    /// 清空并复用调用方传入的集合填充当前所有拥有可见顶层窗口的进程 PID（避免轮询时重复分配 HashSet）。
+    /// </summary>
+    public static void FillVisibleWindowProcessIds(HashSet<uint> target)
+    {
+        target.Clear();
+        _enumVisiblePids = target;
         try
         {
             _ = NativeMethods.EnumWindows(&EnumWindowsCallback, 0);
         }
         catch
         {
-            // 枚举异常时返回已收集到的结果。
+            // 枚举异常时保留已收集到的结果。
         }
         finally
         {
             _enumVisiblePids = null;
         }
-
-        return pids;
     }
 
     // Native AOT 兼容的 EnumWindows 静态非托管回调：收集可见顶层窗口对应的 PID。

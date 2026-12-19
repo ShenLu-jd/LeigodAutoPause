@@ -131,14 +131,29 @@ internal sealed unsafe class ShutdownWindow : IDisposable
         {
             // 第一阶段：注册窗口类并绑定非托管回调 WndProc。
             nint hInstance = NativeMethods.GetModuleHandleW(null);
+            // 优先加载 EXE 内嵌的应用主图标（32×32 与 16×16 共享句柄），确保任务管理器正确显示专属图标而非默认小窗口图标。
+            nint bigIcon = NativeMethods.LoadImageW(hInstance, NativeMethods.IDI_APPLICATION, NativeMethods.IMAGE_ICON, 32, 32, NativeMethods.LR_SHARED);
+            if (bigIcon == 0)
+            {
+                bigIcon = NativeMethods.LoadIconW(hInstance, NativeMethods.IDI_APPLICATION);
+            }
+
+            nint smallIcon = NativeMethods.LoadImageW(hInstance, NativeMethods.IDI_APPLICATION, NativeMethods.IMAGE_ICON, 16, 16, NativeMethods.LR_SHARED);
+            if (smallIcon == 0)
+            {
+                smallIcon = bigIcon;
+            }
+
             fixed (char* className = AppPaths.ShutdownWindowClassName)
             fixed (char* windowTitle = "LeigodAutoPause")
             {
-                var wc = new NativeMethods.WNDCLASSEXW
+                NativeMethods.WNDCLASSEXW wc = new()
                 {
                     cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
                     lpfnWndProc = &WndProc,
                     hInstance = hInstance,
+                    hIcon = bigIcon,
+                    hIconSm = smallIcon,
                     lpszClassName = className
                 };
 

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -53,6 +54,12 @@ internal static partial class LlogsScanner
     private const int MaxFilesPerKind = 6;
     // 单文件最大尾读字节数（4 MiB），避免超大日志造成瞬间内存峰值。
     private const long MaxTailBytes = 4 * 1024 * 1024;
+    // 倒序分块读取的单块大小（64 KiB），严格低于 85 KiB 大对象堆（LOH）门槛以消除 LOH 分配。
+    private const int ReverseChunkSizeBytes = 64 * 1024;
+    // 跨块拼接单行残片的最大字节上限（256 KiB），防止极端畸形超长无换行日志撑爆内存。
+    private const int MaxCarryLineBytes = 256 * 1024;
+    // 单文件 Token 扫描元数据缓存容量上限，防止长期运行后字典无限增长。
+    private const int MaxTokenFileCacheEntries = 128;
     // 合法 account_token 的保守字符长度区间（实测 PC 端为 27 位，预留升级余量）。
     private const int MinTokenLength = 16;
     private const int MaxTokenLength = 128;
@@ -62,6 +69,28 @@ internal static partial class LlogsScanner
     private const string AccStatusNotifyKeyword = "notify [accelerating-status-change]";
     // main-*.log 中记录客户端主进程销毁退出的固定日志关键字。
     private const string HandleDestroyKeyword = "handle destroy";
+
+    // 日志文件元数据快照（字节长度与最后写入 UTC 时间）。
+    private readonly record struct LogFileMeta(string Path, long Length, DateTime LastWriteUtc);
+
+    // 单个日志文件在特定长度与修改时间下的最新 Token 缓存项（未命中时 Hit 为 null）。
+    private readonly record struct TokenFileCacheEntry(long Length, long LastWriteTicksUtc, LogTokenHit? Hit);
+
+    // 保护 TokenFileCache 并发读写的锁对象。
+    private static readonly object TokenFileCacheGate = new();
+    // 键为 "{sourceName}|{filePath}"，用于跳过未发生大小与修改时间变化的日志文件。
+    private static readonly Dictionary<string, TokenFileCacheEntry> TokenFileCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 清空日志文件元数据缓存（仅供单元测试隔离状态使用）。
+    /// </summary>
+    internal static void ClearCacheForTests()
+    {
+        lock (TokenFileCacheGate)
+        {
+            TokenFileCache.Clear();
+        }
+    }
 
     /// <summary>
     /// 扫描所有候选日志目录中的 <c>http-*.log</c>、<c>socket-*.log</c> 与 <c>main-*.log</c>（作为第 3 备份源），
@@ -95,46 +124,38 @@ internal static partial class LlogsScanner
     }
 
     /// <summary>
-    /// 从最新的 <c>main-*.log</c> 中倒序解析雷神当前加速状态与游戏名称（无需解密 SDK 文件）。
+    /// 从最新的 <c>main-*.log</c> 中倒序分块解析雷神当前加速状态与游戏名称（无需解密 SDK 文件，命中即停）。
     /// 若在状态事件之前先遇到 <c>handle destroy</c>，说明客户端已退出，返回 <see cref="AccelerationStatusSnapshot.IsAccelerating"/> 为 false。
     /// </summary>
     public static AccelerationStatusSnapshot? GetLatestAccelerationStatus(IEnumerable<string> llogsDirs)
     {
-        List<string> files = EnumerateNewestFiles(llogsDirs, "main-*.log", MaxFilesPerKind);
-        foreach (string file in files)
+        List<LogFileMeta> files = EnumerateNewestFiles(llogsDirs, "main-*.log", MaxFilesPerKind);
+        foreach (LogFileMeta meta in files)
         {
-            DateTimeOffset fileWriteUtc;
-            try
-            {
-                fileWriteUtc = File.GetLastWriteTimeUtc(file);
-            }
-            catch
-            {
-                continue;
-            }
+            DateTimeOffset fileWriteUtc = new(meta.LastWriteUtc, TimeSpan.Zero);
+            AccelerationStatusSnapshot? resolved = null;
 
-            string[] lines = ReadTailLinesShared(file);
-            for (int i = lines.Length - 1; i >= 0; i--)
+            ForEachTailLineReverse(meta.Path, line =>
             {
-                string line = lines[i];
                 if (line.Contains(HandleDestroyKeyword, StringComparison.OrdinalIgnoreCase))
                 {
                     DateTimeOffset destroyUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsedDestroy)
                         ? parsedDestroy
                         : fileWriteUtc;
-                    return new AccelerationStatusSnapshot(false, null, null, destroyUtc);
+                    resolved = new AccelerationStatusSnapshot(false, null, null, destroyUtc);
+                    return true;
                 }
 
                 int idx = line.IndexOf(AccStatusNotifyKeyword, StringComparison.OrdinalIgnoreCase);
                 if (idx < 0)
                 {
-                    continue;
+                    return false;
                 }
 
                 int jsonStart = line.IndexOf('{', idx + AccStatusNotifyKeyword.Length);
                 if (jsonStart < 0)
                 {
-                    continue;
+                    return false;
                 }
 
                 DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsedTs)
@@ -152,7 +173,7 @@ internal static partial class LlogsScanner
                     // before-start 属于启动过渡态，跳过继续向前查找明确状态或等下一轮变为 running。
                     if (string.Equals(status, "before-start", StringComparison.OrdinalIgnoreCase))
                     {
-                        continue;
+                        return false;
                     }
 
                     bool isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
@@ -175,12 +196,19 @@ internal static partial class LlogsScanner
                         }
                     }
 
-                    return new AccelerationStatusSnapshot(isRunning, gameId, gameName, tsUtc);
+                    resolved = new AccelerationStatusSnapshot(isRunning, gameId, gameName, tsUtc);
+                    return true;
                 }
                 catch
                 {
                     // 单行 JSON 不完整或结构改版时忽略该行并继续向前扫描。
+                    return false;
                 }
+            });
+
+            if (resolved is not null)
+            {
+                return resolved;
             }
         }
 
@@ -189,51 +217,52 @@ internal static partial class LlogsScanner
 
     /// <summary>
     /// 检查 <c>main-*.log</c> 中在指定 UTC 时间之后（含 2 秒时钟容差）是否出现过 <c>ipc handle pause-user-time</c>。
-    /// 用于降级提醒模式下避免“用户已手动暂停却仍误弹忘关提醒”。
+    /// 采用倒序分块流式读取并命中即停，用于降级提醒模式下避免“用户已手动暂停却仍误弹忘关提醒”。
     /// </summary>
     public static bool HasManualPauseSince(IEnumerable<string> llogsDirs, DateTimeOffset sinceUtc)
     {
         DateTimeOffset threshold = sinceUtc.AddSeconds(-2);
-        List<string> files = EnumerateNewestFiles(llogsDirs, "main-*.log", MaxFilesPerKind);
+        DateTimeOffset fileCutoff = sinceUtc.AddMinutes(-2);
+        List<LogFileMeta> files = EnumerateNewestFiles(llogsDirs, "main-*.log", MaxFilesPerKind);
 
-        foreach (string file in files)
+        foreach (LogFileMeta meta in files)
         {
-            DateTimeOffset fileWriteUtc;
-            try
-            {
-                fileWriteUtc = File.GetLastWriteTimeUtc(file);
-            }
-            catch
-            {
-                continue;
-            }
+            DateTimeOffset fileWriteUtc = new(meta.LastWriteUtc, TimeSpan.Zero);
 
             // 文件最后修改时间明显早于检查起点（留 2 分钟余量防文件系统时间戳粒度偏差）时直接跳过。
-            if (fileWriteUtc < sinceUtc.AddMinutes(-2))
+            if (fileWriteUtc < fileCutoff)
             {
                 continue;
             }
 
-            string[] lines = ReadTailLinesShared(file);
-            for (int i = lines.Length - 1; i >= 0; i--)
+            bool found = false;
+            ForEachTailLineReverse(meta.Path, line =>
             {
-                string line = lines[i];
                 if (!line.Contains(ManualPauseKeyword, StringComparison.OrdinalIgnoreCase))
                 {
-                    continue;
+                    return false;
                 }
 
                 if (TryParseLogLineTimestampUtc(line, out DateTimeOffset lineUtc))
                 {
                     if (lineUtc >= threshold)
                     {
+                        found = true;
                         return true;
                     }
                 }
                 else if (fileWriteUtc >= threshold)
                 {
+                    found = true;
                     return true;
                 }
+
+                return false;
+            });
+
+            if (found)
+            {
+                return true;
             }
         }
 
@@ -294,7 +323,7 @@ internal static partial class LlogsScanner
     }
 
     /// <summary>
-    /// 遍历某类日志文件（按最新写入倒序），调用指定提取器找出时间戳最新的一条 Token 命中记录。
+    /// 遍历某类日志文件（按最新写入倒序），结合文件元数据缓存与早停策略找出时间戳最新的一条 Token 命中记录。
     /// </summary>
     private static LogTokenHit? ScanLatestInPattern(
         IReadOnlyList<string> dirs,
@@ -303,42 +332,66 @@ internal static partial class LlogsScanner
         Func<string, string?> extractor)
     {
         LogTokenHit? best = null;
-        List<string> files = EnumerateNewestFiles(dirs, searchPattern, MaxFilesPerKind);
+        List<LogFileMeta> files = EnumerateNewestFiles(dirs, searchPattern, MaxFilesPerKind);
 
-        foreach (string file in files)
+        foreach (LogFileMeta meta in files)
         {
-            DateTimeOffset fileWriteUtc;
-            try
+            DateTimeOffset fileWriteUtc = new(meta.LastWriteUtc, TimeSpan.Zero);
+
+            // 文件列表已按最后写入时间倒序排列；若当前文件明显早于已命中的最新记录（留 2 分钟时钟余量），直接早停。
+            if (best is not null && fileWriteUtc < best.TimestampUtc.AddMinutes(-2))
             {
-                fileWriteUtc = File.GetLastWriteTimeUtc(file);
-            }
-            catch
-            {
-                continue;
-            }
-
-            // 倒序扫描单文件行，优先命中该文件内最新的 Token。
-            string[] lines = ReadTailLinesShared(file);
-            for (int i = lines.Length - 1; i >= 0; i--)
-            {
-                string line = lines[i];
-                string? token = extractor(line);
-                if (token is null)
-                {
-                    continue;
-                }
-
-                DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsed)
-                    ? parsed
-                    : fileWriteUtc;
-
-                if (best is null || tsUtc > best.TimestampUtc)
-                {
-                    best = new LogTokenHit(token, sourceName, tsUtc, file);
-                }
-
-                // 单个滚动日志按时间顺序追加，倒序首次命中即为该文件最新记录。
                 break;
+            }
+
+            string cacheKey = $"{sourceName}|{meta.Path}";
+            long writeTicks = meta.LastWriteUtc.Ticks;
+            LogTokenHit? fileHit = null;
+            bool cacheMatched = false;
+
+            lock (TokenFileCacheGate)
+            {
+                if (TokenFileCache.TryGetValue(cacheKey, out TokenFileCacheEntry entry) &&
+                    entry.Length == meta.Length &&
+                    entry.LastWriteTicksUtc == writeTicks)
+                {
+                    fileHit = entry.Hit;
+                    cacheMatched = true;
+                }
+            }
+
+            if (!cacheMatched)
+            {
+                // 缓存未命中时采用 64 KiB 零 LOH 倒序分块流式扫描，首条命中即为该文件最新记录并立即停读。
+                ForEachTailLineReverse(meta.Path, line =>
+                {
+                    string? token = extractor(line);
+                    if (token is null)
+                    {
+                        return false;
+                    }
+
+                    DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsed)
+                        ? parsed
+                        : fileWriteUtc;
+                    fileHit = new LogTokenHit(token, sourceName, tsUtc, meta.Path);
+                    return true;
+                });
+
+                lock (TokenFileCacheGate)
+                {
+                    if (TokenFileCache.Count >= MaxTokenFileCacheEntries && !TokenFileCache.ContainsKey(cacheKey))
+                    {
+                        TokenFileCache.Clear();
+                    }
+
+                    TokenFileCache[cacheKey] = new TokenFileCacheEntry(meta.Length, writeTicks, fileHit);
+                }
+            }
+
+            if (fileHit is not null && (best is null || fileHit.TimestampUtc > best.TimestampUtc))
+            {
+                best = fileHit;
             }
         }
 
@@ -435,10 +488,10 @@ internal static partial class LlogsScanner
         return true;
     }
 
-    // 跨多个候选目录枚举匹配文件，按最后修改时间倒序截断至指定数量。
-    private static List<string> EnumerateNewestFiles(IEnumerable<string> dirs, string pattern, int limit)
+    // 跨多个候选目录枚举匹配文件，单次读取 FileInfo 的长度与最后写入时间并按修改时间倒序截断。
+    private static List<LogFileMeta> EnumerateNewestFiles(IEnumerable<string> dirs, string pattern, int limit)
     {
-        var items = new List<(string Path, DateTime WriteUtc)>();
+        List<LogFileMeta> items = new();
         foreach (string dir in dirs)
         {
             if (!Directory.Exists(dir))
@@ -452,7 +505,13 @@ internal static partial class LlogsScanner
                 {
                     try
                     {
-                        items.Add((file, File.GetLastWriteTimeUtc(file)));
+                        FileInfo info = new(file);
+                        if (!info.Exists)
+                        {
+                            continue;
+                        }
+
+                        items.Add(new LogFileMeta(info.FullName, info.Length, info.LastWriteTimeUtc));
                     }
                     catch
                     {
@@ -466,11 +525,13 @@ internal static partial class LlogsScanner
             }
         }
 
-        return items
-            .OrderByDescending(x => x.WriteUtc)
-            .Take(limit)
-            .Select(x => x.Path)
-            .ToList();
+        items.Sort((a, b) => b.LastWriteUtc.CompareTo(a.LastWriteUtc));
+        if (items.Count > limit)
+        {
+            items.RemoveRange(limit, items.Count - limit);
+        }
+
+        return items;
     }
 
     // 统计多个目录下符合通配符的文件总数，跳过不可访问目录。
@@ -492,45 +553,179 @@ internal static partial class LlogsScanner
     }
 
     /// <summary>
-    /// 使用 <see cref="FileShare.ReadWrite"/> 与 <see cref="FileShare.Delete"/> 共享模式只读读取文件尾部最多 4 MiB，
-    /// 确保不会阻断雷神主进程追加写入或跨日轮转日志。
+    /// 使用 <see cref="FileShare.ReadWrite"/> 与 <see cref="FileShare.Delete"/> 共享模式，
+    /// 通过 64 KiB 租用缓冲区从文件尾部向前倒序逐行扫描（最多回溯 <see cref="MaxTailBytes"/>），
+    /// 避免整文件读入大对象堆（LOH）；回调 <paramref name="onLine"/> 返回 true 时立即停止读取。
     /// </summary>
-    private static string[] ReadTailLinesShared(string filePath)
+    private static void ForEachTailLineReverse(string filePath, Func<string, bool> onLine)
     {
+        byte[] chunk = ArrayPool<byte>.Shared.Rent(ReverseChunkSizeBytes);
         try
         {
-            using var fs = new FileStream(
+            // 第一阶段：以共享只读方式打开文件，确保不阻断雷神写入或滚动轮转。
+            using FileStream fs = new(
                 filePath,
                 FileMode.Open,
                 FileAccess.Read,
-                FileShare.ReadWrite | FileShare.Delete);
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096);
 
-            long length = fs.Length;
-            if (length == 0)
+            long fileLength = fs.Length;
+            if (fileLength <= 0)
             {
-                return [];
+                return;
             }
 
-            // 超过 4 MiB 时从尾部定位并丢弃可能截断的首行残片。
-            bool trimmedHead = length > MaxTailBytes;
-            if (trimmedHead)
+            long minPos = Math.Max(0L, fileLength - MaxTailBytes);
+            long pos = fileLength;
+            // 保存跨块未完结行的后半段原始 UTF-8 字节（始终保持正向顺序）。
+            byte[] carry = [];
+
+            // 第二阶段：从文件末尾逐块向前 Seek 读取，按换行符 0x0A 逆序切分完整文本行。
+            while (pos > minPos)
             {
-                fs.Seek(-MaxTailBytes, SeekOrigin.End);
+                int toRead = (int)Math.Min(ReverseChunkSizeBytes, pos - minPos);
+                pos -= toRead;
+                fs.Seek(pos, SeekOrigin.Begin);
+
+                int bytesRead = ReadExactUpTo(fs, chunk.AsSpan(0, toRead));
+                if (bytesRead <= 0)
+                {
+                    break;
+                }
+
+                int segEnd = bytesRead;
+                for (int i = bytesRead - 1; i >= 0; i--)
+                {
+                    if (chunk[i] != (byte)'\n')
+                    {
+                        continue;
+                    }
+
+                    int segStart = i + 1;
+                    bool isFileStartLine = pos == 0 && segStart == 0;
+                    string? line = DecodeCombinedLine(chunk.AsSpan(segStart, segEnd - segStart), carry, isFileStartLine);
+                    carry = [];
+                    segEnd = i;
+
+                    if (line is not null && onLine(line))
+                    {
+                        return;
+                    }
+                }
+
+                // 将当前块开头尚未遇到换行符的字节前置拼接到 carry，等待与上一块末尾合并。
+                if (segEnd > 0)
+                {
+                    ReadOnlySpan<byte> prefix = chunk.AsSpan(0, segEnd);
+                    if (prefix.Length + carry.Length > MaxCarryLineBytes)
+                    {
+                        // 极端超长无换行内容直接丢弃过旧残片，防止持续堆积占用堆内存。
+                        carry = [];
+                    }
+                    else if (carry.Length == 0)
+                    {
+                        carry = prefix.ToArray();
+                    }
+                    else
+                    {
+                        byte[] merged = new byte[prefix.Length + carry.Length];
+                        prefix.CopyTo(merged);
+                        carry.CopyTo(merged.AsSpan(prefix.Length));
+                        carry = merged;
+                    }
+                }
             }
 
-            using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            if (trimmedHead)
+            // 第三阶段：仅当回溯抵达文件绝对起始偏移 0 时才输出首行；否则丢弃 4 MiB 窗口头部截断残片。
+            if (minPos == 0 && carry.Length > 0)
             {
-                _ = reader.ReadLine();
+                string? firstLine = DecodeCombinedLine(carry, [], stripUtf8Bom: true);
+                if (firstLine is not null)
+                {
+                    _ = onLine(firstLine);
+                }
             }
-
-            string content = reader.ReadToEnd();
-            return content.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
         }
         catch
         {
-            return [];
+            // 单文件被轮转删除或暂时不可读时静默跳过。
         }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunk);
+        }
+    }
+
+    // 在单次 Seek 后循环读取直至填满目标 Span 或遇到 EOF，正确处理底层文件流的短读。
+    private static int ReadExactUpTo(FileStream fs, Span<byte> destination)
+    {
+        int totalRead = 0;
+        while (totalRead < destination.Length)
+        {
+            int n = fs.Read(destination[totalRead..]);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            totalRead += n;
+        }
+
+        return totalRead;
+    }
+
+    // 将当前块切片与跨块 carry 合并为 UTF-8 字符串，自动剥离行尾 '\r' 与文件首部 UTF-8 BOM；空行返回 null。
+    private static string? DecodeCombinedLine(ReadOnlySpan<byte> head, ReadOnlySpan<byte> tail, bool stripUtf8Bom)
+    {
+        int totalLen = head.Length + tail.Length;
+        if (totalLen == 0)
+        {
+            return null;
+        }
+
+        // 若没有跨块拼接，直接基于 Span 原地解码，零额外字节拷贝。
+        if (tail.Length == 0)
+        {
+            ReadOnlySpan<byte> slice = TrimBomAndTrailingCr(head, stripUtf8Bom);
+            return slice.IsEmpty ? null : Encoding.UTF8.GetString(slice);
+        }
+
+        byte[]? rented = null;
+        try
+        {
+            Span<byte> buffer = totalLen <= 1024
+                ? stackalloc byte[totalLen]
+                : (rented = ArrayPool<byte>.Shared.Rent(totalLen)).AsSpan(0, totalLen);
+
+            head.CopyTo(buffer);
+            tail.CopyTo(buffer[head.Length..]);
+            ReadOnlySpan<byte> slice = TrimBomAndTrailingCr(buffer, stripUtf8Bom);
+            return slice.IsEmpty ? null : Encoding.UTF8.GetString(slice);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    // 去除可选的文件首部 UTF-8 BOM（EF BB BF）与末尾回车符 '\r'。
+    private static ReadOnlySpan<byte> TrimBomAndTrailingCr(ReadOnlySpan<byte> span, bool stripUtf8Bom)
+    {
+        if (stripUtf8Bom && span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+        {
+            span = span[3..];
+        }
+
+        while (!span.IsEmpty && span[^1] == (byte)'\r')
+        {
+            span = span[..^1];
+        }
+
+        return span;
     }
 
     // 匹配日志行首 [PID][yyyy-MM-dd HH:mm:ss.fff] 时间前缀。

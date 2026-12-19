@@ -113,6 +113,42 @@ internal static class GameProcessDetector
         "vgtray.exe",
         "sguard64.exe",
         "sguardsvc64.exe",
+        // 常见 Windows 核心与系统后台常驻进程（提前跳过以大幅减少 OpenProcess 与路径字符串分配）
+        "system",
+        "registry",
+        "memory compression",
+        "idle",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "services.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "svchost.exe",
+        "dwm.exe",
+        "fontdrvhost.exe",
+        "sihost.exe",
+        "ctfmon.exe",
+        "taskhostw.exe",
+        "runtimebroker.exe",
+        "dllhost.exe",
+        "wmiprvse.exe",
+        "spoolsv.exe",
+        "searchindexer.exe",
+        "msmpeng.exe",
+        "audiodg.exe",
+        "securityhealthservice.exe",
+        "smartscreen.exe",
+        "backgroundtaskhost.exe",
+        "comppkgsrv.exe",
+        "widgetservice.exe",
+        "widgets.exe",
+        "phoneexperiencehost.exe",
+        "lockapp.exe",
+        "msedgewebview2.exe",
+        "dashost.exe",
+        "nissrv.exe",
+        "wudfhost.exe",
         // 崩溃上报、安装器、升级器与系统命令外壳
         "crashreportclient.exe",
         "crashhandler.exe",
@@ -238,20 +274,69 @@ internal static class GameProcessDetector
     // 启发式本地识别时跳过的系统、开发工具与常用办公目录前缀（避免扫描或误判非游戏软件）。
     private static readonly string[] NonGameSystemPathPrefixes = BuildNonGameSystemPathPrefixes();
 
+    // 零分配备用查找视图：直接基于 ReadOnlySpan<char> 查询 BuiltInIgnoredExeNames，避免为每个进程创建 string。
+    private static readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> BuiltInIgnoredLookup =
+        BuiltInIgnoredExeNames.GetAlternateLookup<ReadOnlySpan<char>>();
+
+    /// <summary>
+    /// 在调用 <c>OpenProcess</c> 查询完整镜像路径之前，零分配地判断给定进程名是否应直接跳过。
+    /// 规则优先级与 <see cref="DetectActiveGames"/> 完全一致：用户忽略黑名单 &gt; 用户自定义白名单 &gt; 内置黑名单与子串规则。
+    /// </summary>
+    public static bool ShouldSkipProcessName(
+        ReadOnlySpan<char> exeNameSpan,
+        HashSet<string>? userIgnored,
+        HashSet<string>? userCustom)
+    {
+        if (exeNameSpan.IsEmpty)
+        {
+            return true;
+        }
+
+        if (userIgnored is not null && userIgnored.Count > 0 &&
+            userIgnored.GetAlternateLookup<ReadOnlySpan<char>>().Contains(exeNameSpan))
+        {
+            return true;
+        }
+
+        if (userCustom is not null && userCustom.Count > 0 &&
+            userCustom.GetAlternateLookup<ReadOnlySpan<char>>().Contains(exeNameSpan))
+        {
+            return false;
+        }
+
+        if (BuiltInIgnoredLookup.Contains(exeNameSpan))
+        {
+            return true;
+        }
+
+        foreach (string sub in BuiltInIgnoredSubstrings)
+        {
+            if (exeNameSpan.Contains(sub.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /// <summary>
     /// 从当前进程快照中筛选出正在运行的游戏进程列表。
     /// 优先级：用户忽略黑名单 &gt; 用户自定义白名单 &gt; 内置黑名单 &gt; 游戏库目录路径匹配 &gt; 清单已知主进程名匹配
     /// &gt; 独占全屏 D3D 检测（本地零配置） &gt; 可见窗口引擎/SDK 目录指纹（本地零配置）。
+    /// 可传入预构建的 <paramref name="prebuiltUserIgnored"/> 与 <paramref name="prebuiltUserCustom"/> 以避免每轮重复分配 HashSet。
     /// </summary>
     public static List<DetectedGameProcess> DetectActiveGames(
         IReadOnlyList<RunningProcessInfo> processes,
         GameLibraryCatalog catalog,
         AppConfig config,
         IReadOnlySet<uint>? visibleWindowPids = null,
-        uint? exclusiveFullscreenD3dPid = null)
+        uint? exclusiveFullscreenD3dPid = null,
+        IReadOnlySet<string>? prebuiltUserIgnored = null,
+        IReadOnlySet<string>? prebuiltUserCustom = null)
     {
-        HashSet<string> userIgnored = BuildNormalizedExeSet(config.IgnoredProcesses);
-        HashSet<string> userCustom = BuildNormalizedExeSet(config.CustomGameProcesses);
+        IReadOnlySet<string> userIgnored = prebuiltUserIgnored ?? BuildNormalizedExeSet(config.IgnoredProcesses);
+        IReadOnlySet<string> userCustom = prebuiltUserCustom ?? BuildNormalizedExeSet(config.CustomGameProcesses);
         List<DetectedGameProcess> matched = new();
 
         foreach (RunningProcessInfo proc in processes)
@@ -628,8 +713,10 @@ internal static class GameProcessDetector
         return list.ToArray();
     }
 
-    // 将配置字符串集合规范化为忽略大小写的 exe 文件名集合。
-    private static HashSet<string> BuildNormalizedExeSet(IEnumerable<string> items)
+    /// <summary>
+    /// 将配置字符串集合规范化为忽略大小写的 exe 文件名集合（供守护进程启动时预构建复用）。
+    /// </summary>
+    public static HashSet<string> BuildNormalizedExeSet(IEnumerable<string> items)
     {
         HashSet<string> set = new(StringComparer.OrdinalIgnoreCase);
         foreach (string item in items)
