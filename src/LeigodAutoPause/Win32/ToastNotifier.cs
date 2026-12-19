@@ -18,13 +18,17 @@ internal static class ToastNotifier
             return;
         }
 
+        // 优先加载 EXE 内嵌的应用主图标（.NET <ApplicationIcon> 默认资源 ID 为 IDI_APPLICATION/32512），缺失时回退至系统默认图标。
+        nint appIcon = NativeMethods.LoadIconW(NativeMethods.GetModuleHandleW(null), NativeMethods.IDI_APPLICATION);
+        nint hIcon = appIcon != 0 ? appIcon : NativeMethods.LoadIconW(0, NativeMethods.IDI_APPLICATION);
+
         var nid = new NativeMethods.NOTIFYICONDATAW
         {
             cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
             hWnd = ownerHwnd,
             uID = BalloonIconId,
             uFlags = NativeMethods.NIF_ICON | NativeMethods.NIF_TIP | NativeMethods.NIF_INFO,
-            hIcon = NativeMethods.LoadIconW(0, NativeMethods.IDI_APPLICATION),
+            hIcon = hIcon,
             dwInfoFlags = isWarning
                 ? NativeMethods.NIIF_WARNING
                 : NativeMethods.NIIF_INFO,

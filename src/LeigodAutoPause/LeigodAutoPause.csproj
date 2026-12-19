@@ -11,7 +11,8 @@
     <PublishAot>true</PublishAot>
     <OptimizationPreference>Size</OptimizationPreference>
     <StripSymbols>true</StripSymbols>
-    <Version>1.1.0</Version>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>..\..\assets\app.ico</ApplicationIcon>
     <Company>LeigodAutoPause</Company>
     <Product>LeigodAutoPause</Product>
     <Description>雷神加速器零入侵自动暂停与关机兜底提醒守护工具</Description>

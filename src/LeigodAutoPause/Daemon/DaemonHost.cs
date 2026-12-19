@@ -32,6 +32,8 @@ internal sealed class DaemonHost : IDisposable
     private readonly FileLogger _logger;
     // 仅内存生效的测试开关：忽略本地 token.dat 与 llogs 中的 Token 提取（不改动磁盘文件），用于安全验收降级提醒链路。
     private readonly bool _simulateNoToken;
+    // 是否在隐藏消息窗口就绪后弹一条“已在后台启动”提示（仅用户双击 EXE 或从开始菜单手动拉起时为 true，开机自启保持静默）。
+    private readonly bool _notifyOnStart;
     // 统一停止信号，用于协同退出监测循环与开机/唤醒恢复任务。
     private readonly CancellationTokenSource _cts = new();
     // 接收关机/休眠/唤醒广播与卸载停止信号的不可见顶层 Win32 窗口。
@@ -55,12 +57,19 @@ internal sealed class DaemonHost : IDisposable
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
     /// </summary>
     /// <param name="simulateNoToken">为 true 时仅在内存中模拟无 Token 降级态，不读取也不修改 <c>token.dat</c>。</param>
-    public DaemonHost(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger, bool simulateNoToken = false)
+    /// <param name="notifyOnStart">为 true 时在守护窗口就绪后弹出启动成功气泡，用于双击 EXE 的交互反馈。</param>
+    public DaemonHost(
+        AppConfig config,
+        DpapiTokenStore tokenStore,
+        FileLogger logger,
+        bool simulateNoToken = false,
+        bool notifyOnStart = false)
     {
         _config = config;
         _tokenStore = tokenStore;
         _logger = logger;
         _simulateNoToken = simulateNoToken;
+        _notifyOnStart = notifyOnStart;
         _sessionGuard = new SessionGuard();
         _api = new LeigodApiClient();
         _window = new ShutdownWindow(
@@ -102,8 +111,12 @@ internal sealed class DaemonHost : IDisposable
 
         TrySyncTokenFromLlogs("startup");
 
-        // 第三阶段：启动隐藏 Win32 消息窗口，异步执行一次开机/遗留会话恢复，并进入轻量进程监测循环。
+        // 第三阶段：启动隐藏 Win32 消息窗口，必要时给出手动启动反馈，异步执行一次开机/遗留会话恢复并进入轻量监测循环。
         _window.Start();
+        if (_notifyOnStart)
+        {
+            _window.ShowNotification("LeigodAutoPause 已在后台启动", "关闭雷神或关机时将自动为你暂停计时");
+        }
         Task startupRecovery = RecoverPendingSessionAsync("startup", _cts.Token);
 
         try

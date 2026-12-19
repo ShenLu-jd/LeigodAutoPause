@@ -32,9 +32,21 @@ internal static class Program
             return daemon.Run();
         }
 
-        ConsoleHelper.AttachParentIfNeeded();
+        bool hasConsole = ConsoleHelper.AttachParentIfNeeded();
 
-        if (args.Length == 0 || IsHelpArg(args[0]))
+        if (args.Length == 0)
+        {
+            // 在 CMD/PowerShell 中无参数调用仍打印帮助；在资源管理器双击或点击开始菜单（无父控制台）时直接后台拉起守护并给予气泡反馈。
+            if (hasConsole)
+            {
+                PrintHelp();
+                return 0;
+            }
+
+            return RunInteractiveDoubleClick(config, tokenStore, logger);
+        }
+
+        if (IsHelpArg(args[0]))
         {
             PrintHelp();
             return 0;
@@ -58,6 +70,30 @@ internal static class Program
         };
     }
 
+    /// <summary>
+    /// 响应用户双击 EXE 或点击开始菜单快捷方式的无参数无控制台启动：
+    /// 未运行时后台启动守护并弹启动提示；已在运行时弹“已在后台运行中”提示后安全退出。
+    /// </summary>
+    private static int RunInteractiveDoubleClick(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
+    {
+        if (IsDaemonRunning())
+        {
+            using var window = new ShutdownWindow(
+                _ => ShutdownReaction.AllowImmediate,
+                () => { },
+                () => { },
+                logger);
+            window.Start();
+            window.ShowNotification("LeigodAutoPause 已在后台运行中", "无需重复启动，关闭雷神或关机时会自动暂停");
+            // 气泡依托临时窗口句柄显示，等待 5.5 秒后再销毁以免被系统提前撤下。
+            Thread.Sleep(5500);
+            return 0;
+        }
+
+        using var daemon = new DaemonHost(config, tokenStore, logger, simulateNoToken: false, notifyOnStart: true);
+        return daemon.Run();
+    }
+
     // 识别常见帮助参数别名。
     private static bool IsHelpArg(string arg) =>
         arg is "-h" or "--help" or "/?" or "help";
@@ -65,7 +101,8 @@ internal static class Program
     // 打印命令行用法与子命令说明。
     private static void PrintHelp()
     {
-        Console.WriteLine("LeigodAutoPause v1.1.0 — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
+        Console.WriteLine("LeigodAutoPause v1.0.0 — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
+        Console.WriteLine("提示：直接双击 leigod-pause.exe 或点击开始菜单快捷方式，会自动在后台启动或检查守护状态。");
         Console.WriteLine();
         Console.WriteLine("用法:");
         Console.WriteLine("  leigod-pause --daemon [--simulate-no-token]  启动后台隐形守护（可纯内存模拟无 Token）");

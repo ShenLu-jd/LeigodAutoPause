@@ -6,7 +6,7 @@
 
 #define MyAppName "LeigodAutoPause"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.0.0"
 #endif
 #define MyAppExeName "leigod-pause.exe"
 
@@ -24,6 +24,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
+SetupIconFile=..\assets\app.ico
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
@@ -35,8 +36,8 @@ Source: "..\publish\win-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorever
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LeigodAutoPause"; ValueData: """{app}\{#MyAppExeName}"" --daemon"; Flags: uninsdeletevalue
 
 [Icons]
-; 提供开始菜单入口，方便用户手动结束进程后一键重新启动后台守护。
-Name: "{group}\启动 {#MyAppName}（后台守护）"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"
+; 不传 --daemon 参数，以便用户从开始菜单手动点击时获得“已在后台启动 / 已在后台运行中”气泡反馈（开机自启仍走 --daemon 保持静默）。
+Name: "{group}\启动 {#MyAppName}（后台守护）"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
