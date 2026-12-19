@@ -1,5 +1,6 @@
 using LeigodAutoPause.Api;
 using LeigodAutoPause.Config;
+using LeigodAutoPause.Games;
 using LeigodAutoPause.Leigod;
 using LeigodAutoPause.Logging;
 using LeigodAutoPause.Win32;
@@ -16,6 +17,8 @@ internal sealed class DaemonHost : IDisposable
 {
     // 雷神运行期间定期重扫 llogs 同步最新 Token 的间隔时间。
     private static readonly TimeSpan TokenRefreshInterval = TimeSpan.FromSeconds(30);
+    // 雷神运行期间定期重扫多平台游戏安装库的间隔时间（兼顾新装游戏发现与低开销）。
+    private static readonly TimeSpan GameCatalogRefreshInterval = TimeSpan.FromMinutes(10);
     // 降级态检查 main-*.log 中近期手动暂停记录时的最大回溯窗口。
     private static readonly TimeSpan ManualPauseLookback = TimeSpan.FromMinutes(5);
 
@@ -52,6 +55,12 @@ internal sealed class DaemonHost : IDisposable
     private int _resumeRecoveryGate;
     // 标记唤醒/开机时因锁屏或桌面未就绪而暂缓了未暂停强提醒，待解锁桌面后再补弹并清空标记。
     private volatile bool _deferredReminderWaitingUnlock;
+    // 二期游戏退出防误停宽限状态机。
+    private readonly GameWatchStateMachine _gameWatch = new();
+    // 最近一次扫描得到的本机游戏安装库目录快照（按 10 分钟周期懒刷新）。
+    private GameLibraryCatalog? _gameCatalog;
+    // 上一轮日志输出的游戏监控状态阶段，用于仅在阶段切换时记录简洁日志。
+    private GameWatchPhase _lastLoggedGamePhase = GameWatchPhase.Idle;
 
     /// <summary>
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
@@ -179,6 +188,16 @@ internal sealed class DaemonHost : IDisposable
                 HandleLeigodExit(ct);
             }
 
+        if (isRunning && _config.WatchGameExit)
+            {
+                StepGameWatch(DateTimeOffset.UtcNow);
+            }
+            else if (!isRunning && _gameWatch.Phase != GameWatchPhase.Idle)
+            {
+                _gameWatch.Reset();
+                _lastLoggedGamePhase = GameWatchPhase.Idle;
+            }
+
             if (_deferredReminderWaitingUnlock && !IsDesktopLockedOrAbsent())
             {
                 _ = RecoverPendingSessionAsync("desktop-ready", ct);
@@ -206,6 +225,10 @@ internal sealed class DaemonHost : IDisposable
             _logger.Info("leigod.exe 已重新启动，取消本次退出自动暂停");
             return;
         }
+
+        // 雷神已退出时重置游戏监控状态机，避免下次启动沿用旧倒计时。
+        _gameWatch.Reset();
+        _lastLoggedGamePhase = GameWatchPhase.Idle;
 
         if (!_config.PauseOnLeigodExit)
         {
@@ -280,6 +303,8 @@ internal sealed class DaemonHost : IDisposable
         }
 
         DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
+        _gameWatch.Reset();
+        _lastLoggedGamePhase = GameWatchPhase.Idle;
         _logger.Info($"收到系统事件 [{reason}]，开始执行关机/休眠保护");
         TrySyncTokenFromLlogs($"system:{reason}");
 
@@ -484,10 +509,127 @@ internal sealed class DaemonHost : IDisposable
     }
 
     /// <summary>
-    /// 按给定超时与重试次数同步调用雷神云端暂停接口。
-    /// 仅在真实执行暂停成功（PausedNow）且非恢复流程内部时按配置弹静音轻通知。
+    /// 推进一次二期游戏退出监控：定期刷新游戏库目录快照，检测活跃游戏进程，
+    /// 并在宽限倒计时归零时按“主路径幂等暂停 / 无 Token 降级提醒”执行处理。
     /// </summary>
-    private PauseOutcome ExecuteApiPause(string trigger, string token, TimeSpan perHostTimeout, int maxAttempts)
+    private void StepGameWatch(DateTimeOffset nowUtc)
+    {
+        try
+        {
+            if (_gameCatalog is null || (nowUtc - _gameCatalog.ScannedAtUtc) >= GameCatalogRefreshInterval)
+            {
+                _gameCatalog = GameLibraryScanner.Scan(_config);
+                _logger.Info($"已刷新游戏安装库快照：目录={_gameCatalog.Directories.Count}，已知主进程={_gameCatalog.KnownMainExeNames.Count}");
+            }
+
+            List<RunningProcessInfo> processes = ProcessSnapshot.EnumerateProcesses(includeFullPath: true);
+            List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(processes, _gameCatalog, _config);
+
+            int graceSec = Math.Clamp(_config.GameExitGraceSeconds, 30, 1800);
+            TimeSpan graceDuration = TimeSpan.FromSeconds(graceSec);
+            GameWatchTickResult tick = _gameWatch.Update(true, activeGames, nowUtc, graceDuration);
+
+            if (tick.Phase != _lastLoggedGamePhase)
+            {
+                switch (tick.Phase)
+                {
+                    case GameWatchPhase.Playing:
+                        string resumeLabel = _lastLoggedGamePhase == GameWatchPhase.GraceCountdown ? "已重连/切换游戏，取消暂停倒计时" : "确认进入游戏";
+                        _logger.Info($"[game-watch] {resumeLabel}：{tick.SummaryGameName ?? "未知游戏"}");
+                        break;
+
+                    case GameWatchPhase.GraceCountdown:
+                        _logger.Info($"[game-watch] 游戏《{tick.SummaryGameName ?? "未知"}》已退出，开始 {graceSec} 秒宽限倒计时");
+                        break;
+                }
+
+                _lastLoggedGamePhase = tick.Phase;
+            }
+
+            if (tick.Action == GameWatchActionKind.TriggerAutoPause)
+            {
+                _lastLoggedGamePhase = GameWatchPhase.Idle;
+                HandleGameExitAutoPause(tick.SummaryGameName, graceSec, nowUtc);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn($"[game-watch] 轮询异常：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 游戏退出熬过宽限期后的暂停与降级提醒处理（遵循决策：只要雷神开着且刚玩过游戏退出就幂等暂停）。
+    /// </summary>
+    private void HandleGameExitAutoPause(string? detectedGameName, int graceSeconds, DateTimeOffset nowUtc)
+    {
+        TrySyncTokenFromLlogs("before-game-exit-pause");
+
+        // 若雷神 main 日志当前明确记录了正在加速的游戏名，优先用于通知文案。
+        IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(_leigodDir ?? LeigodLocator.Locate(_config.LeigodDir));
+        AccelerationStatusSnapshot? acc = llogsDirs.Count > 0 ? LlogsScanner.GetLatestAccelerationStatus(llogsDirs) : null;
+        string gameLabel = acc is { IsAccelerating: true } && !string.IsNullOrWhiteSpace(acc.GameName)
+            ? acc.GameName
+            : string.IsNullOrWhiteSpace(detectedGameName) ? "游戏" : detectedGameName;
+        int graceMinutes = Math.Max(1, (int)Math.Round(graceSeconds / 60.0));
+
+        string? token = GetUsableToken();
+        if (token is not null)
+        {
+            string notifyTitle = "游戏已退出，雷神已自动暂停";
+            string notifyBody = $"检测到《{gameLabel}》已退出满 {graceMinutes} 分钟，已为你自动暂停计时";
+            PauseOutcome outcome = ExecuteApiPause("game-exit", token, TimeSpan.FromSeconds(5), maxAttempts: 2, notifyTitle, notifyBody);
+            switch (outcome)
+            {
+                case PauseOutcome.PausedNow:
+                case PauseOutcome.AlreadyPaused:
+                    return;
+
+                case PauseOutcome.Failed:
+                    if (_config.FallbackReminder)
+                    {
+                        _window.ShowNotification(
+                            "游戏已退出但暂停失败",
+                            $"《{gameLabel}》退出已满 {graceMinutes} 分钟，网络异常未能暂停，请手动核对",
+                            isWarning: true);
+                    }
+                    return;
+
+                case PauseOutcome.SessionExpired:
+                    _tokenMarkedExpired = true;
+                    break;
+            }
+        }
+
+        if (!_config.FallbackReminder)
+        {
+            return;
+        }
+
+        if (HasManualPauseSince(nowUtc.AddSeconds(-graceSeconds - 30)))
+        {
+            _logger.Info($"[game-exit] 检测到近期已手动暂停，跳过《{gameLabel}》退出提醒");
+            return;
+        }
+
+        _window.ShowNotification(
+            "游戏已退出，请确认是否暂停雷神",
+            $"检测到《{gameLabel}》已退出满 {graceMinutes} 分钟，当前无法自动暂停，请及时核对",
+            isWarning: true);
+        _logger.Warn($"[game-exit] 无可用 Token，已弹出《{gameLabel}》退出未暂停提醒");
+    }
+
+    /// <summary>
+    /// 按给定超时与重试次数同步调用雷神云端暂停接口。
+    /// 仅在真实执行暂停成功（PausedNow）且非恢复流程内部时按配置弹通知（支持自定义标题与正文）。
+    /// </summary>
+    private PauseOutcome ExecuteApiPause(
+        string trigger,
+        string token,
+        TimeSpan perHostTimeout,
+        int maxAttempts,
+        string? customTitle = null,
+        string? customBody = null)
     {
         PauseOutcome lastOutcome = PauseOutcome.Failed;
 
@@ -502,10 +644,11 @@ internal sealed class DaemonHost : IDisposable
                 case PauseOutcome.PausedNow:
                     if (_config.NotifyOnPause && !trigger.StartsWith("recovery:", StringComparison.Ordinal))
                     {
-                        string body = trigger.StartsWith("system:", StringComparison.Ordinal)
+                        string title = customTitle ?? "雷神已自动暂停";
+                        string body = customBody ?? (trigger.StartsWith("system:", StringComparison.Ordinal)
                             ? "关机/休眠前已为你暂停计时"
-                            : "检测到雷神退出，已为你暂停计时";
-                        _window.ShowNotification("雷神已自动暂停", body);
+                            : "检测到雷神退出，已为你暂停计时");
+                        _window.ShowNotification(title, body);
                     }
                     return PauseOutcome.PausedNow;
 

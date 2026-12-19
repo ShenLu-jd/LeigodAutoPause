@@ -21,6 +21,16 @@ internal sealed class AppConfig
     public bool PauseOnShutdownOrSleep { get; set; } = true;
     // 退出后二次确认延时（单位：ms；运行时限幅 500–10000ms），过滤雷神更新/内部重启导致的瞬时进程消失。
     public int ExitConfirmDelayMs { get; set; } = 2000;
+    // 是否启用二期“游戏进程全部退出且熬过宽限期后自动暂停雷神”。
+    public bool WatchGameExit { get; set; } = true;
+    // 所有游戏退出后的宽限倒计时（单位：秒；默认 300 秒即 5 分钟；运行时限幅 30–1800 秒）。
+    public int GameExitGraceSeconds { get; set; } = 300;
+    // 用户自定义的游戏进程名白名单（如 "MyIndieGame.exe"），用于覆盖未接入主流平台的独立游戏。
+    public List<string> CustomGameProcesses { get; set; } = new();
+    // 用户自定义的独立游戏目录白名单（目录内非黑名单 exe 均视为游戏）。
+    public List<string> CustomGameDirs { get; set; } = new();
+    // 用户显式忽略的进程名黑名单（优先级最高，绝不计入活跃游戏）。
+    public List<string> IgnoredProcesses { get; set; } = new();
 
     /// <summary>
     /// 读取配置文件；文件不存在、内容损坏或反序列化异常时安全回退为默认配置。

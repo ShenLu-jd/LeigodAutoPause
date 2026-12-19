@@ -1,6 +1,7 @@
 using LeigodAutoPause.Api;
 using LeigodAutoPause.Config;
 using LeigodAutoPause.Daemon;
+using LeigodAutoPause.Games;
 using LeigodAutoPause.Leigod;
 using LeigodAutoPause.Logging;
 using LeigodAutoPause.Win32;
@@ -60,6 +61,8 @@ internal static class Program
             "status" => RunStatusAsync(config, tokenStore).GetAwaiter().GetResult(),
             "sync" => RunSync(config, tokenStore, logger),
             "pause" => RunPauseAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
+            "games" => RunGames(config),
+            "game" => RunGameRule(rest, config),
             "config" => RunConfig(rest, config),
             "doctor" => RunDoctor(config, tokenStore, logger),
             "logs" => RunLogs(rest, logger),
@@ -109,10 +112,19 @@ internal static class Program
         Console.WriteLine("  leigod-pause status                查看守护、雷神、日志源、会话与 Token 状态");
         Console.WriteLine("  leigod-pause sync                  立即从雷神官方 llogs 只读提取并加密保存 Token");
         Console.WriteLine("  leigod-pause pause                 立即调用云端接口执行暂停");
+        Console.WriteLine("  leigod-pause games                 查看当前加速游戏、已扫描游戏库与活跃游戏进程");
+        Console.WriteLine("  leigod-pause game <子命令>         管理独立游戏白名单与忽略黑名单");
+        Console.WriteLine("    add <exe或目录>                  添加非平台独立游戏进程名或安装目录");
+        Console.WriteLine("    remove <exe或目录>               移除自定义游戏进程名或目录");
+        Console.WriteLine("    ignore <exe>                     忽略误报进程（最高优先级）");
+        Console.WriteLine("    unignore <exe>                   取消忽略指定进程");
+        Console.WriteLine("    list                             查看当前自定义白名单与黑名单");
         Console.WriteLine("  leigod-pause logs [行数]           查看 app.log 路径与最近 N 行日志（默认 30 行）");
         Console.WriteLine("  leigod-pause test-notify [warn]    立即弹出一条带系统提示音的测试气泡通知");
         Console.WriteLine("  leigod-pause config [选项]         查看或修改配置项");
         Console.WriteLine("    --notify on|off                  真实暂停成功时是否弹提示音通知");
+        Console.WriteLine("    --watch-games on|off             是否启用游戏退出后自动暂停（默认 on）");
+        Console.WriteLine("    --game-grace <秒>                全部游戏退出后的宽限倒计时（30-1800，默认 300）");
         Console.WriteLine("    --fallback-reminder on|off       无 Token 降级态是否启用忘关强提醒");
         Console.WriteLine("    --shutdown-warn on|off           无 Token 关机时是否短暂提示（3.5 秒）");
         Console.WriteLine("    --pause-on-exit on|off           雷神退出时是否自动暂停/提醒");
@@ -138,14 +150,17 @@ internal static class Program
 
         IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(leigodDir);
         LlogsHealthSummary health = LlogsScanner.InspectHealth(llogsDirs);
+        AccelerationStatusSnapshot? accStatus = llogsDirs.Count > 0 ? LlogsScanner.GetLatestAccelerationStatus(llogsDirs) : null;
         CachedTokenRecord? tokenRecord = tokenStore.Load();
         SessionState session = new SessionGuard().Load();
 
         Console.WriteLine("=== LeigodAutoPause 状态 ===");
-        Console.WriteLine($"运行模式   : 零入侵双日志自动暂停 + 降级智能提醒（不修改任何雷神文件）");
+        Console.WriteLine($"运行模式   : 零入侵双日志自动暂停 + 游戏退出宽限监控 + 降级智能提醒");
         Console.WriteLine($"守护进程   : {(daemonRunning ? "运行中" : "未运行")}");
         Console.WriteLine($"雷神进程   : {(leigodRunning ? "运行中" : "未运行")}");
         Console.WriteLine($"雷神目录   : {leigodDir ?? "未找到"}{(version is null ? "" : $" (v{version})")}");
+        Console.WriteLine($"加速状态   : {FormatAccelerationStatus(accStatus)}");
+        Console.WriteLine($"游戏监控   : {(config.WatchGameExit ? $"开启（宽限 {Math.Clamp(config.GameExitGraceSeconds, 30, 1800)} 秒）" : "关闭")}");
         Console.WriteLine($"日志目录   : {(health.ExistingDirs.Count > 0 ? string.Join(" ; ", health.ExistingDirs) : "未找到")}");
         Console.WriteLine($"日志探测   : {(health.HasDetectableToken ? $"可提取 Token（来源={health.LatestTokenSource}）" : "未检测到明文 Token（将自动启用降级提醒）")}");
         Console.WriteLine($"会话守卫   : {FormatSessionState(session)}");
@@ -269,6 +284,19 @@ internal static class Program
             changed = true;
         }
 
+        if (TryParseBool(GetOptionValue(args, "--watch-games"), out bool watchGames))
+        {
+            config.WatchGameExit = watchGames;
+            changed = true;
+        }
+
+        string? graceVal = GetOptionValue(args, "--game-grace");
+        if (graceVal is not null && int.TryParse(graceVal, out int parsedGrace))
+        {
+            config.GameExitGraceSeconds = Math.Clamp(parsedGrace, 30, 1800);
+            changed = true;
+        }
+
         string? dirVal = GetOptionValue(args, "--leigod-dir");
         if (dirVal is not null)
         {
@@ -289,6 +317,8 @@ internal static class Program
         Console.WriteLine($"ShutdownWarn     : {(config.WarnOnShutdownWithoutToken ? "on" : "off")}");
         Console.WriteLine($"PauseExit        : {(config.PauseOnLeigodExit ? "on" : "off")}");
         Console.WriteLine($"PauseSleep       : {(config.PauseOnShutdownOrSleep ? "on" : "off")}");
+        Console.WriteLine($"WatchGameExit    : {(config.WatchGameExit ? "on" : "off")}");
+        Console.WriteLine($"GameExitGraceSec : {Math.Clamp(config.GameExitGraceSeconds, 30, 1800)}");
         return 0;
     }
 
@@ -449,6 +479,162 @@ internal static class Program
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// 只读扫描并展示雷神加速状态、本机各游戏平台安装库目录、当前活跃游戏进程及自定义规则统计。
+    /// </summary>
+    private static int RunGames(AppConfig config)
+    {
+        string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
+        IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(leigodDir);
+        AccelerationStatusSnapshot? accStatus = llogsDirs.Count > 0 ? LlogsScanner.GetLatestAccelerationStatus(llogsDirs) : null;
+        GameLibraryCatalog catalog = GameLibraryScanner.Scan(config);
+        List<RunningProcessInfo> processes = ProcessSnapshot.EnumerateProcesses(includeFullPath: true);
+        List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(processes, catalog, config);
+
+        Console.WriteLine("=== 游戏退出监控诊断 ===");
+        Console.WriteLine($"监控开关   : {(config.WatchGameExit ? "开启" : "关闭")}（退出宽限 {Math.Clamp(config.GameExitGraceSeconds, 30, 1800)} 秒）");
+        Console.WriteLine($"加速状态   : {FormatAccelerationStatus(accStatus)}");
+        Console.WriteLine($"自定义规则 : 白名单 exe={config.CustomGameProcesses.Count}, 目录={config.CustomGameDirs.Count}, 忽略={config.IgnoredProcesses.Count}");
+        Console.WriteLine($"游戏库目录 : 共 {catalog.Directories.Count} 个，已知主进程名 {catalog.KnownMainExeNames.Count} 个");
+        foreach (GameLibraryEntry entry in catalog.Directories)
+        {
+            string label = string.IsNullOrWhiteSpace(entry.DisplayName) ? string.Empty : $" ({entry.DisplayName})";
+            Console.WriteLine($"  - [{entry.Platform}] {entry.DirectoryPath}{label}");
+        }
+
+        Console.WriteLine($"活跃游戏   : 共 {activeGames.Count} 个");
+        foreach (DetectedGameProcess game in activeGames)
+        {
+            Console.WriteLine($"  * PID={game.ProcessId} {game.ExeName} [{game.MatchSource}] 标签={game.DisplayLabel}");
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// 管理非平台独立游戏白名单（进程名或目录）与误报忽略黑名单，立即保存至 <c>config.json</c>。
+    /// </summary>
+    private static int RunGameRule(string[] args, AppConfig config)
+    {
+        if (args.Length == 0 || string.Equals(args[0], "list", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("=== 自定义游戏规则 ===");
+            Console.WriteLine($"白名单进程 ({config.CustomGameProcesses.Count}) : {(config.CustomGameProcesses.Count == 0 ? "无" : string.Join(", ", config.CustomGameProcesses))}");
+            Console.WriteLine($"白名单目录 ({config.CustomGameDirs.Count}) : {(config.CustomGameDirs.Count == 0 ? "无" : string.Join(" ; ", config.CustomGameDirs))}");
+            Console.WriteLine($"忽略黑名单 ({config.IgnoredProcesses.Count}) : {(config.IgnoredProcesses.Count == 0 ? "无" : string.Join(", ", config.IgnoredProcesses))}");
+            return 0;
+        }
+
+        string action = args[0].ToLowerInvariant();
+        if (args.Length < 2 || string.IsNullOrWhiteSpace(args[1]))
+        {
+            Console.WriteLine("用法：leigod-pause game add|remove|ignore|unignore <exe或目录>  或  leigod-pause game list");
+            return 1;
+        }
+
+        string target = args[1].Trim().Trim('"');
+        switch (action)
+        {
+            case "add":
+                if (IsLikelyDirectoryInput(target))
+                {
+                    string? normDir = GameLibraryScanner.NormalizeDirectoryWithTrailingSlash(target);
+                    if (normDir is null)
+                    {
+                        Console.WriteLine($"错误：无效目录路径：{target}");
+                        return 1;
+                    }
+
+                    AddUniqueIgnoreCase(config.CustomGameDirs, normDir);
+                    config.Save();
+                    Console.WriteLine($"已添加游戏目录白名单：{normDir}");
+                }
+                else
+                {
+                    string exe = GameProcessDetector.NormalizeExeName(target);
+                    AddUniqueIgnoreCase(config.CustomGameProcesses, exe);
+                    config.Save();
+                    Console.WriteLine($"已添加游戏进程白名单：{exe}");
+                }
+                return 0;
+
+            case "remove":
+                int removed = RemoveIgnoreCase(config.CustomGameProcesses, GameProcessDetector.NormalizeExeName(target))
+                    + RemoveIgnoreCase(config.CustomGameDirs, GameLibraryScanner.NormalizeDirectoryWithTrailingSlash(target) ?? target)
+                    + RemoveIgnoreCase(config.CustomGameDirs, target);
+                if (removed > 0)
+                {
+                    config.Save();
+                    Console.WriteLine($"已从白名单移除 {removed} 项匹配规则。");
+                }
+                else
+                {
+                    Console.WriteLine("未在白名单中找到对应项。");
+                }
+                return 0;
+
+            case "ignore":
+                string ignoreExe = GameProcessDetector.NormalizeExeName(target);
+                AddUniqueIgnoreCase(config.IgnoredProcesses, ignoreExe);
+                config.Save();
+                Console.WriteLine($"已添加忽略黑名单：{ignoreExe}");
+                return 0;
+
+            case "unignore":
+                int unignored = RemoveIgnoreCase(config.IgnoredProcesses, GameProcessDetector.NormalizeExeName(target));
+                if (unignored > 0)
+                {
+                    config.Save();
+                    Console.WriteLine($"已取消忽略：{GameProcessDetector.NormalizeExeName(target)}");
+                }
+                else
+                {
+                    Console.WriteLine("忽略黑名单中未找到对应项。");
+                }
+                return 0;
+
+            default:
+                Console.WriteLine($"未知 game 子命令：{action}");
+                return 1;
+        }
+    }
+
+    // 判断用户输入参数更像是目录路径还是 exe 文件名。
+    private static bool IsLikelyDirectoryInput(string target) =>
+        Directory.Exists(target) ||
+        (!target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+         (target.Contains('\\') || target.Contains('/')));
+
+    // 向列表按忽略大小写方式追加唯一项。
+    private static void AddUniqueIgnoreCase(List<string> list, string value)
+    {
+        if (!list.Any(existing => string.Equals(existing, value, StringComparison.OrdinalIgnoreCase)))
+        {
+            list.Add(value);
+        }
+    }
+
+    // 从列表按忽略大小写方式移除所有匹配项并返回移除数量。
+    private static int RemoveIgnoreCase(List<string> list, string value) =>
+        list.RemoveAll(existing => string.Equals(existing, value, StringComparison.OrdinalIgnoreCase));
+
+    // 将加速状态快照格式化为简洁中文摘要。
+    private static string FormatAccelerationStatus(AccelerationStatusSnapshot? acc)
+    {
+        if (acc is null)
+        {
+            return "未知（未在 main 日志中找到记录）";
+        }
+
+        if (!acc.IsAccelerating)
+        {
+            return "未加速";
+        }
+
+        string name = string.IsNullOrWhiteSpace(acc.GameName) ? (acc.GameId ?? "未知游戏") : acc.GameName;
+        return $"加速中（{name}）";
     }
 
     // 将会话守卫状态格式化为简洁的中文摘要。

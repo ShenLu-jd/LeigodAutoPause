@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace LeigodAutoPause.Leigod;
@@ -8,10 +9,19 @@ namespace LeigodAutoPause.Leigod;
 /// 从雷神官方滚动日志中提取到的一条有效 Token 命中记录。
 /// </summary>
 /// <param name="Token">原始 <c>account_token</c> 字符串（仅存于内存并加密写入 DPAPI，禁止写入日志或终端）。</param>
-/// <param name="Source">命中的日志源标识（<c>llogs:http</c> 或 <c>llogs:socket</c>）。</param>
+/// <param name="Source">命中的日志源标识（<c>llogs:http</c>、<c>llogs:socket</c> 或 <c>llogs:main</c>）。</param>
 /// <param name="TimestampUtc">命中日志行对应的 UTC 时间戳（若行首无时间戳则回退至文件最后写入时间）。</param>
 /// <param name="FilePath">命中来源日志文件的绝对路径。</param>
 internal sealed record LogTokenHit(string Token, string Source, DateTimeOffset TimestampUtc, string FilePath);
+
+/// <summary>
+/// 从 <c>main-*.log</c> 的 <c>notify [accelerating-status-change]</c> 记录解析出的最新加速状态快照。
+/// </summary>
+/// <param name="IsAccelerating">当前是否处于雷神加速运行中（<c>status == "running"</c>）。</param>
+/// <param name="GameId">雷神侧游戏 ID 字符串；无事件或关闭时可能为 null。</param>
+/// <param name="GameName">雷神侧游戏中文名称；无事件或关闭时可能为 null。</param>
+/// <param name="TimestampUtc">该状态记录对应的 UTC 时间戳。</param>
+internal sealed record AccelerationStatusSnapshot(bool IsAccelerating, string? GameId, string? GameName, DateTimeOffset TimestampUtc);
 
 /// <summary>
 /// 雷神官方日志目录的只读健康检查摘要（绝不包含真实 Token 内容）。
@@ -48,9 +58,13 @@ internal static partial class LlogsScanner
     private const int MaxTokenLength = 128;
     // main-*.log 中记录用户手动点击或客户端执行暂停的固定日志关键字。
     private const string ManualPauseKeyword = "ipc handle pause-user-time";
+    // main-*.log 中记录加速状态变更通知的固定日志关键字。
+    private const string AccStatusNotifyKeyword = "notify [accelerating-status-change]";
+    // main-*.log 中记录客户端主进程销毁退出的固定日志关键字。
+    private const string HandleDestroyKeyword = "handle destroy";
 
     /// <summary>
-    /// 扫描所有候选日志目录中的 <c>http-*.log</c> 与 <c>socket-*.log</c>，
+    /// 扫描所有候选日志目录中的 <c>http-*.log</c>、<c>socket-*.log</c> 与 <c>main-*.log</c>（作为第 3 备份源），
     /// 返回时间戳最新的一条有效 Token 命中记录；全部缺失或已被脱敏时返回 null。
     /// </summary>
     public static LogTokenHit? ExtractLatestToken(IEnumerable<string> llogsDirs)
@@ -61,21 +75,116 @@ internal static partial class LlogsScanner
             return null;
         }
 
-        // 分别从 HTTP 与 Socket 日志提取各自最新的一条记录，再按时间戳择新。
+        // 分别从 HTTP、Socket 与 Main 三路日志提取各自最新的一条记录，再按时间戳择新。
         LogTokenHit? bestHttp = ScanLatestInPattern(dirs, "http-*.log", "llogs:http", TryExtractHttpToken);
         LogTokenHit? bestSocket = ScanLatestInPattern(dirs, "socket-*.log", "llogs:socket", TryExtractSocketToken);
+        LogTokenHit? bestMain = ScanLatestInPattern(dirs, "main-*.log", "llogs:main", TryExtractMainToken);
 
-        if (bestHttp is null)
+        LogTokenHit? best = bestHttp;
+        if (bestSocket is not null && (best is null || bestSocket.TimestampUtc > best.TimestampUtc))
         {
-            return bestSocket;
+            best = bestSocket;
         }
 
-        if (bestSocket is null)
+        if (bestMain is not null && (best is null || bestMain.TimestampUtc > best.TimestampUtc))
         {
-            return bestHttp;
+            best = bestMain;
         }
 
-        return bestHttp.TimestampUtc >= bestSocket.TimestampUtc ? bestHttp : bestSocket;
+        return best;
+    }
+
+    /// <summary>
+    /// 从最新的 <c>main-*.log</c> 中倒序解析雷神当前加速状态与游戏名称（无需解密 SDK 文件）。
+    /// 若在状态事件之前先遇到 <c>handle destroy</c>，说明客户端已退出，返回 <see cref="AccelerationStatusSnapshot.IsAccelerating"/> 为 false。
+    /// </summary>
+    public static AccelerationStatusSnapshot? GetLatestAccelerationStatus(IEnumerable<string> llogsDirs)
+    {
+        List<string> files = EnumerateNewestFiles(llogsDirs, "main-*.log", MaxFilesPerKind);
+        foreach (string file in files)
+        {
+            DateTimeOffset fileWriteUtc;
+            try
+            {
+                fileWriteUtc = File.GetLastWriteTimeUtc(file);
+            }
+            catch
+            {
+                continue;
+            }
+
+            string[] lines = ReadTailLinesShared(file);
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                string line = lines[i];
+                if (line.Contains(HandleDestroyKeyword, StringComparison.OrdinalIgnoreCase))
+                {
+                    DateTimeOffset destroyUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsedDestroy)
+                        ? parsedDestroy
+                        : fileWriteUtc;
+                    return new AccelerationStatusSnapshot(false, null, null, destroyUtc);
+                }
+
+                int idx = line.IndexOf(AccStatusNotifyKeyword, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0)
+                {
+                    continue;
+                }
+
+                int jsonStart = line.IndexOf('{', idx + AccStatusNotifyKeyword.Length);
+                if (jsonStart < 0)
+                {
+                    continue;
+                }
+
+                DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsedTs)
+                    ? parsedTs
+                    : fileWriteUtc;
+
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(line[jsonStart..]);
+                    JsonElement root = doc.RootElement;
+                    string status = root.TryGetProperty("status", out JsonElement statusEl)
+                        ? statusEl.GetString() ?? string.Empty
+                        : string.Empty;
+
+                    // before-start 属于启动过渡态，跳过继续向前查找明确状态或等下一轮变为 running。
+                    if (string.Equals(status, "before-start", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    bool isRunning = string.Equals(status, "running", StringComparison.OrdinalIgnoreCase);
+                    string? gameId = root.TryGetProperty("id", out JsonElement idEl)
+                        ? idEl.ValueKind == JsonValueKind.Number ? idEl.GetInt64().ToString(CultureInfo.InvariantCulture) : idEl.GetString()
+                        : null;
+                    string? gameName = null;
+                    if (root.TryGetProperty("option", out JsonElement optEl) && optEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (optEl.TryGetProperty("game_name", out JsonElement nameEl) && nameEl.ValueKind == JsonValueKind.String)
+                        {
+                            gameName = nameEl.GetString();
+                        }
+
+                        if (string.IsNullOrWhiteSpace(gameId) && optEl.TryGetProperty("game_id", out JsonElement optIdEl))
+                        {
+                            gameId = optIdEl.ValueKind == JsonValueKind.Number
+                                ? optIdEl.GetInt64().ToString(CultureInfo.InvariantCulture)
+                                : optIdEl.GetString();
+                        }
+                    }
+
+                    return new AccelerationStatusSnapshot(isRunning, gameId, gameName, tsUtc);
+                }
+                catch
+                {
+                    // 单行 JSON 不完整或结构改版时忽略该行并继续向前扫描。
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -281,6 +390,25 @@ internal static partial class LlogsScanner
         return IsPlausibleToken(candidate) ? candidate : null;
     }
 
+    // 从 main-*.log 的 accelerating-status-change 通知 JSON 中提取 account_token（第 3 备份源）。
+    private static string? TryExtractMainToken(string line)
+    {
+        if (!line.Contains(AccStatusNotifyKeyword, StringComparison.OrdinalIgnoreCase) ||
+            !line.Contains("\"account_token\"", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        Match m = MainAccountTokenRegex().Match(line);
+        if (!m.Success)
+        {
+            return null;
+        }
+
+        string candidate = m.Groups[1].Value.Trim();
+        return IsPlausibleToken(candidate) ? candidate : null;
+    }
+
     // 过滤明显无效或已被官方/日志器脱敏的占位字符串（如长度异常、含空白、星号或 REDACTED）。
     private static bool IsPlausibleToken(string value)
     {
@@ -419,4 +547,9 @@ internal static partial class LlogsScanner
     // 示例：{"method":100014,"param":{"token":"Abc123xyz"},"id":1} -> 捕获组 1 为 "Abc123xyz"。
     [GeneratedRegex(@"""method""\s*:\s*100014[^\r\n]*""token""\s*:\s*""([^""\r\n]+)""")]
     private static partial Regex SocketTokenRegex();
+
+    // 匹配 main-*.log 加速通知 JSON 中的 account_token 字段。
+    // 示例：... "account_token":"Abc123xyz","token":"..." -> 捕获组 1 为 "Abc123xyz"。
+    [GeneratedRegex(@"""account_token""\s*:\s*""([^""\r\n]+)""")]
+    private static partial Regex MainAccountTokenRegex();
 }

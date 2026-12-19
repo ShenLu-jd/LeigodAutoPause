@@ -184,6 +184,20 @@ internal static unsafe class NativeMethods
     public static extern bool CloseHandle(nint hObject);
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    public static extern nint OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool QueryFullProcessImageNameW(
+        nint hProcess,
+        uint dwFlags,
+        char* lpExeName,
+        uint* lpdwSize);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern nint LocalFree(nint hMem);
 
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
