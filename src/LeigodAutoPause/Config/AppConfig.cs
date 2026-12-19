@@ -23,6 +23,8 @@ internal sealed class AppConfig
     public int ExitConfirmDelayMs { get; set; } = 2000;
     // 是否启用二期“游戏进程全部退出且熬过宽限期后自动暂停雷神”。
     public bool WatchGameExit { get; set; } = true;
+    // 是否启用非平台本地单机游戏的零配置识别（引擎/SDK 目录指纹 + 独占全屏 D3D 前台进程检测）。
+    public bool DetectLocalGamesHeuristically { get; set; } = true;
     // 所有游戏退出后的宽限倒计时（单位：秒；默认 300 秒即 5 分钟；运行时限幅 30–1800 秒）。
     public int GameExitGraceSeconds { get; set; } = 300;
     // 用户自定义的游戏进程名白名单（如 "MyIndieGame.exe"），用于覆盖未接入主流平台的独立游戏。

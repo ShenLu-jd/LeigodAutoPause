@@ -523,7 +523,18 @@ internal sealed class DaemonHost : IDisposable
             }
 
             List<RunningProcessInfo> processes = ProcessSnapshot.EnumerateProcesses(includeFullPath: true);
-            List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(processes, _gameCatalog, _config);
+            HashSet<uint>? visiblePids = _config.DetectLocalGamesHeuristically
+                ? ProcessSnapshot.GetVisibleWindowProcessIds()
+                : null;
+            uint? fullscreenD3dPid = _config.DetectLocalGamesHeuristically
+                ? NativeMethods.TryGetExclusiveFullscreenD3dPid()
+                : null;
+            List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(
+                processes,
+                _gameCatalog,
+                _config,
+                visiblePids,
+                fullscreenD3dPid);
 
             int graceSec = Math.Clamp(_config.GameExitGraceSeconds, 30, 1800);
             TimeSpan graceDuration = TimeSpan.FromSeconds(graceSec);

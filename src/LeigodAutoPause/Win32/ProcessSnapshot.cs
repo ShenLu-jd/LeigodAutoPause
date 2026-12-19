@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace LeigodAutoPause.Win32;
@@ -15,6 +16,9 @@ internal static unsafe class ProcessSnapshot
 {
     // 查询进程完整镜像路径时使用的固定字符缓冲区上限（覆盖长目录路径）。
     private const int MaxImagePathChars = 1024;
+    // 当前线程在 EnumWindows 枚举期间收集可见窗口所属 PID 的临时集合（避免非托管回调闭包分配）。
+    [ThreadStatic]
+    private static HashSet<uint>? _enumVisiblePids;
 
     /// <summary>
     /// 通过操作系统进程快照检查指定可执行文件名（忽略大小写，如 <c>leigod.exe</c>）是否正在运行。
@@ -110,6 +114,52 @@ internal static unsafe class ProcessSnapshot
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// 枚举当前所有拥有可见顶层窗口的进程 PID 集合（过滤系统伪进程 PID &lt;= 4）。
+    /// 用于本地游戏引擎指纹识别时排除纯后台守护/服务进程。
+    /// </summary>
+    public static HashSet<uint> GetVisibleWindowProcessIds()
+    {
+        HashSet<uint> pids = new();
+        _enumVisiblePids = pids;
+        try
+        {
+            _ = NativeMethods.EnumWindows(&EnumWindowsCallback, 0);
+        }
+        catch
+        {
+            // 枚举异常时返回已收集到的结果。
+        }
+        finally
+        {
+            _enumVisiblePids = null;
+        }
+
+        return pids;
+    }
+
+    // Native AOT 兼容的 EnumWindows 静态非托管回调：收集可见顶层窗口对应的 PID。
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int EnumWindowsCallback(nint hwnd, nint lParam)
+    {
+        HashSet<uint>? set = _enumVisiblePids;
+        if (set is null)
+        {
+            return 0;
+        }
+
+        if (NativeMethods.IsWindowVisible(hwnd))
+        {
+            _ = NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid > 4)
+            {
+                set.Add(pid);
+            }
+        }
+
+        return 1;
     }
 
     /// <summary>

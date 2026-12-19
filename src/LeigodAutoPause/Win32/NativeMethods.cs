@@ -49,6 +49,8 @@ internal static unsafe class NativeMethods
     public const nint WTS_SESSION_UNLOCK = 0x8;
     // SHQueryUserNotificationState 返回值：锁屏、屏保运行或快速切换用户中（此时系统会吞掉托盘气泡）。
     public const int QUNS_NOT_PRESENT = 1;
+    // SHQueryUserNotificationState 返回值：当前前台运行着独占全屏 Direct3D 游戏。
+    public const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
     // ---- 系统托盘临时气泡通知 ----
     public const uint NIM_ADD = 0x00000000;
@@ -245,6 +247,20 @@ internal static unsafe class NativeMethods
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     public static extern nint FindWindowW(char* lpClassName, char* lpWindowName);
 
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern nint GetForegroundWindow();
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool IsWindowVisible(nint hWnd);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool EnumWindows(delegate* unmanaged[Stdcall]<nint, nint, int> lpEnumFunc, nint lParam);
+
     [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool ShutdownBlockReasonCreate(nint hWnd, char* pwszReason);
@@ -270,6 +286,35 @@ internal static unsafe class NativeMethods
     [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool WTSUnRegisterSessionNotification(nint hWnd);
+
+    /// <summary>
+    /// 检测当前前台是否处于独占全屏 Direct3D 模式（<see cref="QUNS_RUNNING_D3D_FULL_SCREEN"/>），
+    /// 命中时返回前台窗口所属进程 PID；否则返回 null。
+    /// </summary>
+    public static uint? TryGetExclusiveFullscreenD3dPid()
+    {
+        try
+        {
+            int hr = SHQueryUserNotificationState(out int state);
+            if (hr != 0 || state != QUNS_RUNNING_D3D_FULL_SCREEN)
+            {
+                return null;
+            }
+
+            nint fg = GetForegroundWindow();
+            if (fg == 0)
+            {
+                return null;
+            }
+
+            _ = GetWindowThreadProcessId(fg, out uint pid);
+            return pid > 4 ? pid : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// 检测当前桌面是否处于锁屏、屏保或未就绪状态（<see cref="QUNS_NOT_PRESENT"/>）。

@@ -9,7 +9,7 @@ namespace LeigodAutoPause.Games;
 /// <param name="ProcessId">Windows 进程 PID。</param>
 /// <param name="ExeName">进程可执行文件名。</param>
 /// <param name="FullPath">完整可执行文件路径；通过清单进程名命中但受权限保护无法读路径时可能为 null。</param>
-/// <param name="MatchSource">命中来源标识（<c>custom-exe</c>、<c>library:{Platform}</c> 或 <c>manifest-exe</c>）。</param>
+/// <param name="MatchSource">命中来源标识（<c>custom-exe</c>、<c>library:{Platform}</c>、<c>manifest-exe</c>、<c>local-fullscreen:D3D</c> 或 <c>local-engine:{Tag}</c>）。</param>
 /// <param name="DisplayLabel">适合用于日志与气泡通知的游戏名称标签。</param>
 internal sealed record DetectedGameProcess(
     uint ProcessId,
@@ -19,14 +19,23 @@ internal sealed record DetectedGameProcess(
     string DisplayLabel);
 
 /// <summary>
-/// 基于多平台游戏库目录、平台清单已知主进程名、内置启动器/反作弊黑名单及用户自定义规则的活跃游戏识别器。
+/// 基于多平台游戏库目录、平台清单已知主进程名、内置启动器/反作弊黑名单、
+/// 本地游戏引擎/SDK 目录指纹、独占全屏 D3D 状态及用户自定义规则的活跃游戏识别器。
 /// </summary>
 internal static class GameProcessDetector
 {
-    // 内置精确排除的进程名集合：涵盖各平台客户端、反作弊服务、崩溃上报、雷神自身与常见系统外壳。
+    // 目录引擎指纹缓存容量上限，防止长期运行后字典无限增长。
+    private const int MaxEngineCacheEntries = 512;
+
+    // 保护目录引擎指纹内存缓存的并发锁。
+    private static readonly object EngineCacheGate = new();
+    // 键为规范化目录路径，值为命中的引擎标识（如 "local-engine:Unity"），未命中时缓存为 null。
+    private static readonly Dictionary<string, string?> DirEngineCache = new(StringComparer.OrdinalIgnoreCase);
+
+    // 内置精确排除的进程名集合：涵盖各平台客户端、二级启动器、反作弊服务、常驻工具、崩溃上报与系统外壳。
     private static readonly HashSet<string> BuiltInIgnoredExeNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        // 游戏平台客户端与覆盖层
+        // 主流游戏平台客户端与覆盖层
         "steam.exe",
         "steamwebhelper.exe",
         "steamservice.exe",
@@ -51,6 +60,31 @@ internal static class GameProcessDetector
         "wegame.exe",
         "tgp_daemon.exe",
         "rail.exe",
+        // 二级弹窗启动器与更多平台客户端（CDPR REDlauncher、Paradox、2K 遗留、Riot、米哈游、Wargaming、Gaijin、GOG、Amazon、itch、Xbox）
+        "redlauncher.exe",
+        "redprelauncher.exe",
+        "dowser.exe",
+        "paradox launcher.exe",
+        "bootstrapper-v2.exe",
+        "t2gplauncher.exe",
+        "riotclientservices.exe",
+        "riotclientux.exe",
+        "riotclientuxrender.exe",
+        "riotclientcrashhandler.exe",
+        "hyp.exe",
+        "zfgamebrowser.exe",
+        "wgc.exe",
+        "wgc_renderer.exe",
+        "gjagent.exe",
+        "gogclient.exe",
+        "galaxyclient.exe",
+        "galaxyclient helper.exe",
+        "galaxycommunication.exe",
+        "amazongames.exe",
+        "amazongamesui.exe",
+        "itch.exe",
+        "xboxpcapp.exe",
+        "gamingservices.exe",
         // 常见 Steam 常驻工具软件（非游戏本体，避免常驻后台导致永远无法触发退出暂停）
         "wallpaper32.exe",
         "wallpaper64.exe",
@@ -97,6 +131,64 @@ internal static class GameProcessDetector
         "explorer.exe"
     };
 
+    // 仅用于“本地启发式识别”阶段排除的常见桌面软件（不影响用户显式白名单）。
+    private static readonly HashSet<string> NonGameDesktopApps = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "opera.exe",
+        "brave.exe",
+        "wechat.exe",
+        "weixin.exe",
+        "qq.exe",
+        "tim.exe",
+        "dingtalk.exe",
+        "feishu.exe",
+        "discord.exe",
+        "slack.exe",
+        "telegram.exe",
+        "rider64.exe",
+        "devenv.exe",
+        "code.exe",
+        "antigravity.exe",
+        "cursor.exe",
+        "idea64.exe",
+        "unity.exe",
+        "unityhub.exe",
+        "unrealeditor.exe",
+        "ue4editor.exe",
+        "blender.exe",
+        "obs64.exe",
+        "obs32.exe",
+        "vlc.exe",
+        "potplayermini64.exe",
+        "cloudmusic.exe",
+        "qqmusic.exe",
+        "spotify.exe",
+        "wps.exe",
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "onenote.exe",
+        "ms-teams.exe",
+        "teams.exe",
+        "notepad.exe",
+        "notepad++.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "taskmgr.exe",
+        "snippingtool.exe",
+        "applicationframehost.exe",
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "nvidia overlay.exe",
+        "nvcontainer.exe",
+        "radeonsoftware.exe"
+    };
+
     // 内置排除的进程名子串（匹配变体崩溃上报、内嵌浏览器、运行库与安装脚本）。
     private static readonly string[] BuiltInIgnoredSubstrings =
     [
@@ -113,7 +205,7 @@ internal static class GameProcessDetector
         "unins"
     ];
 
-    // 内置排除的库内非游戏子文件夹（如 Steam 常驻桌面壁纸或工具软件目录）。
+    // 内置排除的库内非游戏子文件夹（如 Steam 常驻桌面壁纸或运行库目录）。
     private static readonly string[] BuiltInIgnoredSubFolders =
     [
         @"\wallpaper_engine\",
@@ -122,14 +214,41 @@ internal static class GameProcessDetector
         @"\proton "
     ];
 
+    // 高置信度本地游戏引擎/SDK 动态库文件名（存在任意一项即高度确认为游戏安装目录）。
+    private static readonly string[] HighSignalGameSdkDlls =
+    [
+        "steam_api64.dll",
+        "steam_api.dll",
+        "EOSSDK-Win64-Shipping.dll",
+        "EOSSDK-Win32-Shipping.dll",
+        "nvngx_dlss.dll",
+        "ffx_fsr2_api_x64.dll",
+        "amd_ags_x64.dll",
+        "bink2w64.dll",
+        "binkw32.dll",
+        "fmodstudio.dll",
+        "fmod64.dll",
+        "CrySystem.dll",
+        "libScePad.dll",
+        "GFSDK_Aftermath_Lib.x64.dll",
+        "oo2core_9_win64.dll",
+        "oo2core_8_win64.dll"
+    ];
+
+    // 启发式本地识别时跳过的系统、开发工具与常用办公目录前缀（避免扫描或误判非游戏软件）。
+    private static readonly string[] NonGameSystemPathPrefixes = BuildNonGameSystemPathPrefixes();
+
     /// <summary>
     /// 从当前进程快照中筛选出正在运行的游戏进程列表。
-    /// 优先级：用户忽略黑名单 &gt; 用户自定义白名单 &gt; 内置黑名单 &gt; 游戏库目录路径匹配 &gt; 清单已知主进程名匹配。
+    /// 优先级：用户忽略黑名单 &gt; 用户自定义白名单 &gt; 内置黑名单 &gt; 游戏库目录路径匹配 &gt; 清单已知主进程名匹配
+    /// &gt; 独占全屏 D3D 检测（本地零配置） &gt; 可见窗口引擎/SDK 目录指纹（本地零配置）。
     /// </summary>
     public static List<DetectedGameProcess> DetectActiveGames(
         IReadOnlyList<RunningProcessInfo> processes,
         GameLibraryCatalog catalog,
-        AppConfig config)
+        AppConfig config,
+        IReadOnlySet<uint>? visibleWindowPids = null,
+        uint? exclusiveFullscreenD3dPid = null)
     {
         HashSet<string> userIgnored = BuildNormalizedExeSet(config.IgnoredProcesses);
         HashSet<string> userCustom = BuildNormalizedExeSet(config.CustomGameProcesses);
@@ -157,7 +276,7 @@ internal static class GameProcessDetector
                 continue;
             }
 
-            // 3. 过滤内置启动器、反作弊、崩溃上报与安装器等非游戏本体进程。
+            // 3. 过滤内置启动器、二级弹窗壳、反作弊、崩溃上报与安装器等非游戏本体进程。
             if (IsBuiltInIgnored(exe))
             {
                 continue;
@@ -180,6 +299,34 @@ internal static class GameProcessDetector
             {
                 string label = Path.GetFileNameWithoutExtension(exe);
                 matched.Add(new DetectedGameProcess(proc.ProcessId, exe, proc.FullPath, "manifest-exe", label));
+                continue;
+            }
+
+            // 以下为非平台本地单机游戏的零配置启发式识别（仅在开关开启且不属于系统/桌面办公软件时执行）。
+            if (!config.DetectLocalGamesHeuristically || IsNonGameDesktopAppOrPath(exe, proc.FullPath))
+            {
+                continue;
+            }
+
+            // 6. 独占全屏 Direct3D 前台进程识别：可捕获任意全屏 3D 本地单机游戏。
+            if (exclusiveFullscreenD3dPid.HasValue && proc.ProcessId == exclusiveFullscreenD3dPid.Value)
+            {
+                string label = DeriveLocalGameLabel(proc.FullPath, exe);
+                matched.Add(new DetectedGameProcess(proc.ProcessId, exe, proc.FullPath, "local-fullscreen:D3D", label));
+                continue;
+            }
+
+            // 7. 可见窗口进程的引擎/游戏 SDK 目录指纹识别（要求有可见窗口以排除后台常驻服务）。
+            if (visibleWindowPids is not null &&
+                visibleWindowPids.Contains(proc.ProcessId) &&
+                !string.IsNullOrWhiteSpace(proc.FullPath))
+            {
+                string? engineTag = ProbeLocalGameEngineTag(exe, proc.FullPath);
+                if (engineTag is not null)
+                {
+                    string label = DeriveLocalGameLabel(proc.FullPath, exe);
+                    matched.Add(new DetectedGameProcess(proc.ProcessId, exe, proc.FullPath, engineTag, label));
+                }
             }
         }
 
@@ -202,6 +349,122 @@ internal static class GameProcessDetector
         return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             ? name
             : name + ".exe";
+    }
+
+    /// <summary>
+    /// 探测本地可执行文件是否具有强游戏引擎或游戏 SDK 目录特征（带上限 512 项的内存缓存）。
+    /// </summary>
+    internal static string? ProbeLocalGameEngineTag(string exeName, string fullPath)
+    {
+        if (exeName.EndsWith("-Win64-Shipping.exe", StringComparison.OrdinalIgnoreCase) ||
+            exeName.EndsWith("-Win32-Shipping.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return "local-engine:Unreal";
+        }
+
+        string? dir = Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(dir))
+        {
+            return null;
+        }
+
+        lock (EngineCacheGate)
+        {
+            if (DirEngineCache.TryGetValue(dir, out string? cached))
+            {
+                return cached;
+            }
+        }
+
+        string? detected = InspectDirectoryForGameEngine(dir);
+
+        lock (EngineCacheGate)
+        {
+            if (DirEngineCache.Count >= MaxEngineCacheEntries)
+            {
+                DirEngineCache.Clear();
+            }
+            DirEngineCache[dir] = detected;
+        }
+
+        return detected;
+    }
+
+    // 检查进程所在目录（及上一层父目录）是否包含 Unity 引擎或高置信度游戏 SDK 动态库。
+    private static string? InspectDirectoryForGameEngine(string exeDir)
+    {
+        try
+        {
+            if (File.Exists(Path.Combine(exeDir, "UnityPlayer.dll")) ||
+                File.Exists(Path.Combine(exeDir, "GameAssembly.dll")))
+            {
+                return "local-engine:Unity";
+            }
+
+            if (ContainsAnyFile(exeDir, HighSignalGameSdkDlls))
+            {
+                return "local-engine:GameSDK";
+            }
+
+            string? parentDir = Path.GetDirectoryName(exeDir.TrimEnd('\\', '/'));
+            if (!string.IsNullOrWhiteSpace(parentDir) && !IsDriveRoot(parentDir))
+            {
+                if (ContainsAnyFile(parentDir, HighSignalGameSdkDlls))
+                {
+                    return "local-engine:GameSDK";
+                }
+            }
+        }
+        catch
+        {
+            // 单目录读取权限不足时静默跳过。
+        }
+
+        return null;
+    }
+
+    // 检查目录内是否存在数组中的任意一个文件名。
+    private static bool ContainsAnyFile(string dir, string[] fileNames)
+    {
+        foreach (string fileName in fileNames)
+        {
+            if (File.Exists(Path.Combine(dir, fileName)))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 判断是否为磁盘根目录（如 "D:\"），避免把游戏特征扫描扩大到整块磁盘根目录。
+    private static bool IsDriveRoot(string path)
+    {
+        string trimmed = path.TrimEnd('\\', '/');
+        return trimmed.Length <= 2;
+    }
+
+    // 判断是否属于常见非游戏桌面软件或系统/开发工具安装路径。
+    private static bool IsNonGameDesktopAppOrPath(string exeName, string? fullPath)
+    {
+        if (NonGameDesktopApps.Contains(exeName))
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return false;
+        }
+
+        foreach (string prefix in NonGameSystemPathPrefixes)
+        {
+            if (fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // 检查路径是否位于内置忽略的非游戏子目录中（用户自定义目录不适用此过滤）。
@@ -279,6 +542,90 @@ internal static class GameProcessDetector
         }
 
         return Path.GetFileNameWithoutExtension(exeName);
+    }
+
+    // 为本地非平台游戏生成友好标签：优先去除常见 UE/子目录（如 Win64/Binaries）后的文件夹名，回退 exe 主名。
+    private static string DeriveLocalGameLabel(string? fullPath, string exeName)
+    {
+        if (!string.IsNullOrWhiteSpace(fullPath))
+        {
+            string? dir = Path.GetDirectoryName(fullPath);
+            while (!string.IsNullOrWhiteSpace(dir) && !IsDriveRoot(dir))
+            {
+                string name = Path.GetFileName(dir);
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    !string.Equals(name, "Win64", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "Win32", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "Binaries", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "bin", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(name, "x64", StringComparison.OrdinalIgnoreCase))
+                {
+                    return name;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+        }
+
+        return Path.GetFileNameWithoutExtension(exeName);
+    }
+
+    // 构建启发式本地识别要跳过的系统/开发工具/浏览器目录前缀集合。
+    private static string[] BuildNonGameSystemPathPrefixes()
+    {
+        List<string> list = new();
+        void Add(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            string normalized = path.EndsWith('\\') ? path : path + "\\";
+            list.Add(normalized);
+        }
+
+        string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string progFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+        Add(win);
+        Add(appData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            Add(Path.Combine(localAppData, "Programs", "Microsoft VS Code"));
+            Add(Path.Combine(localAppData, "Programs", "Antigravity"));
+            Add(Path.Combine(localAppData, "Programs", "Cursor"));
+            Add(Path.Combine(localAppData, "JetBrains"));
+            Add(Path.Combine(localAppData, "Google"));
+            Add(Path.Combine(localAppData, "Microsoft"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(progFiles))
+        {
+            Add(Path.Combine(progFiles, "JetBrains"));
+            Add(Path.Combine(progFiles, "Microsoft Visual Studio"));
+            Add(Path.Combine(progFiles, "Google"));
+            Add(Path.Combine(progFiles, "Mozilla Firefox"));
+            Add(Path.Combine(progFiles, "Microsoft Office"));
+            Add(Path.Combine(progFiles, "Adobe"));
+            Add(Path.Combine(progFiles, "OBS Studio"));
+            Add(Path.Combine(progFiles, "obs-studio"));
+            Add(Path.Combine(progFiles, "VideoLAN"));
+            Add(Path.Combine(progFiles, "Unity"));
+            Add(Path.Combine(progFiles, "Blender Foundation"));
+            Add(Path.Combine(progFiles, "NVIDIA Corporation"));
+        }
+
+        if (!string.IsNullOrWhiteSpace(progFilesX86))
+        {
+            Add(Path.Combine(progFilesX86, "Google"));
+            Add(Path.Combine(progFilesX86, "Microsoft"));
+            Add(Path.Combine(progFilesX86, "NVIDIA Corporation"));
+        }
+
+        return list.ToArray();
     }
 
     // 将配置字符串集合规范化为忽略大小写的 exe 文件名集合。

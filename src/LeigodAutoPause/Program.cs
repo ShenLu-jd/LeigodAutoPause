@@ -124,6 +124,7 @@ internal static class Program
         Console.WriteLine("  leigod-pause config [选项]         查看或修改配置项");
         Console.WriteLine("    --notify on|off                  真实暂停成功时是否弹提示音通知");
         Console.WriteLine("    --watch-games on|off             是否启用游戏退出后自动暂停（默认 on）");
+        Console.WriteLine("    --local-game-detect on|off       是否启用本地非平台游戏零配置识别（默认 on）");
         Console.WriteLine("    --game-grace <秒>                全部游戏退出后的宽限倒计时（30-1800，默认 300）");
         Console.WriteLine("    --fallback-reminder on|off       无 Token 降级态是否启用忘关强提醒");
         Console.WriteLine("    --shutdown-warn on|off           无 Token 关机时是否短暂提示（3.5 秒）");
@@ -290,6 +291,12 @@ internal static class Program
             changed = true;
         }
 
+        if (TryParseBool(GetOptionValue(args, "--local-game-detect"), out bool localGameDetect))
+        {
+            config.DetectLocalGamesHeuristically = localGameDetect;
+            changed = true;
+        }
+
         string? graceVal = GetOptionValue(args, "--game-grace");
         if (graceVal is not null && int.TryParse(graceVal, out int parsedGrace))
         {
@@ -318,6 +325,7 @@ internal static class Program
         Console.WriteLine($"PauseExit        : {(config.PauseOnLeigodExit ? "on" : "off")}");
         Console.WriteLine($"PauseSleep       : {(config.PauseOnShutdownOrSleep ? "on" : "off")}");
         Console.WriteLine($"WatchGameExit    : {(config.WatchGameExit ? "on" : "off")}");
+        Console.WriteLine($"LocalGameDetect  : {(config.DetectLocalGamesHeuristically ? "on" : "off")}");
         Console.WriteLine($"GameExitGraceSec : {Math.Clamp(config.GameExitGraceSeconds, 30, 1800)}");
         return 0;
     }
@@ -491,10 +499,22 @@ internal static class Program
         AccelerationStatusSnapshot? accStatus = llogsDirs.Count > 0 ? LlogsScanner.GetLatestAccelerationStatus(llogsDirs) : null;
         GameLibraryCatalog catalog = GameLibraryScanner.Scan(config);
         List<RunningProcessInfo> processes = ProcessSnapshot.EnumerateProcesses(includeFullPath: true);
-        List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(processes, catalog, config);
+        HashSet<uint>? visiblePids = config.DetectLocalGamesHeuristically
+            ? ProcessSnapshot.GetVisibleWindowProcessIds()
+            : null;
+        uint? fullscreenD3dPid = config.DetectLocalGamesHeuristically
+            ? NativeMethods.TryGetExclusiveFullscreenD3dPid()
+            : null;
+        List<DetectedGameProcess> activeGames = GameProcessDetector.DetectActiveGames(
+            processes,
+            catalog,
+            config,
+            visiblePids,
+            fullscreenD3dPid);
 
         Console.WriteLine("=== 游戏退出监控诊断 ===");
         Console.WriteLine($"监控开关   : {(config.WatchGameExit ? "开启" : "关闭")}（退出宽限 {Math.Clamp(config.GameExitGraceSeconds, 30, 1800)} 秒）");
+        Console.WriteLine($"本地识别   : {(config.DetectLocalGamesHeuristically ? "开启（引擎/SDK 目录指纹 + 独占全屏 D3D）" : "关闭")}");
         Console.WriteLine($"加速状态   : {FormatAccelerationStatus(accStatus)}");
         Console.WriteLine($"自定义规则 : 白名单 exe={config.CustomGameProcesses.Count}, 目录={config.CustomGameDirs.Count}, 忽略={config.IgnoredProcesses.Count}");
         Console.WriteLine($"游戏库目录 : 共 {catalog.Directories.Count} 个，已知主进程名 {catalog.KnownMainExeNames.Count} 个");

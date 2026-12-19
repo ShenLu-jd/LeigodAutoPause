@@ -7,7 +7,8 @@
 - **完全零入侵**：不修改 `app.asar`、不注入进程、不开启调试端口，雷神更新（如 `11.3.3.6` 反篡改自检）绝不影响启动。
 - **三路官方日志同步 Token**：以共享只读方式读取雷神官方 `resources\llogs\http-*.log`、`socket-*.log` 与 `main-*.log`（兼容 AppData 回退目录），提取最新 `account_token` 并通过 Windows DPAPI 加密持久化，免除频繁短信登录。
 - **二期：游戏退出 5 分钟防误停自动暂停**：
-  - 自动探测 Steam（支持多盘 `libraryfolders.vdf`）、Epic（含 `MainWindowProcessName`）、Ubisoft、EA、Rockstar、Battle.net 与 WeGame 游戏目录，支持 CLI 自定义白名单与忽略黑名单（自动过滤启动器、反作弊与崩溃上报）。
+  - 自动探测 Steam（支持多盘 `libraryfolders.vdf`）、Epic（含 `MainWindowProcessName`）、GOG Galaxy、Xbox/PCGP、Riot、Ubisoft、EA、Rockstar、Battle.net、HoYoPlay/米哈游、Wargaming、Gaijin、WeGame、Amazon 与 itch.io，内置二级启动器（CDPR REDlauncher / Paradox / 2K 遗留）、反作弊、崩溃上报与 Steam 常驻工具黑名单。
+  - 非平台本地单机游戏支持三层零配置识别：可见窗口游戏引擎/SDK 目录指纹（Unity / Unreal / Steam/EOS/DLSS/Bink/FMOD 等）+ 独占全屏 Direct3D 前台进程检测 + CLI 白名单兜底。
   - 防误停宽限状态机：`Idle → WarmingUp (≥15s) → Playing → GraceCountdown (默认 300s) → 自动暂停`；重连/切游戏立即取消倒计时，挂加速下载不误停。
 - **双层防线（自动暂停 + 降级智能提醒）**：
   - **主路径（有可用 Token）**：雷神退出或系统关机/休眠时立即调用 `/api/user/pause`（双域名自动 failover，400803 幂等视为已暂停）；断网或突然断电遗留的会话会在下次开机/唤醒后自动补停。

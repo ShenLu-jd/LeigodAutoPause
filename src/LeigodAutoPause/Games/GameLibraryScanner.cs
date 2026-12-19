@@ -50,7 +50,14 @@ internal static partial class GameLibraryScanner
         "redistributable",
         "anticheat",
         "crash handler",
-        "installer"
+        "installer",
+        "game center",
+        "vanguard",
+        "riot client",
+        "hoyoplay",
+        "米哈游启动器",
+        "启动器",
+        "updater"
     ];
 
     /// <summary>
@@ -83,11 +90,15 @@ internal static partial class GameLibraryScanner
         // 第二阶段：扫描 Epic Games 的 .item 详细清单（含 MainWindowProcessName）与 LauncherInstalled.dat。
         ScanEpicLibraries(AddDir, knownExes);
 
-        // 第三阶段：扫描 Ubisoft、EA、Rockstar、Battle.net 与 WeGame。
+        // 第三阶段：扫描 GOG、Xbox/PCGP、Riot、Ubisoft、EA、Rockstar、Battle.net、HoYoPlay、Wargaming、Gaijin、WeGame、Amazon 与 itch.io。
+        ScanGogGames(AddDir);
+        ScanXboxGames(AddDir);
+        ScanRiotGames(AddDir);
         ScanUbisoftGames(AddDir);
         ScanEaGames(AddDir);
         ScanPublisherUninstallEntries(AddDir);
         ScanWeGameLibrary(AddDir);
+        ScanAmazonAndItch(AddDir);
 
         // 第四阶段：合并用户在配置中手动添加的独立游戏目录。
         foreach (string customDir in config.CustomGameDirs)
@@ -331,6 +342,175 @@ internal static partial class GameLibraryScanner
         }
     }
 
+    // 扫描 GOG Galaxy 写入注册表的全部游戏安装路径与显示名。
+    private static void ScanGogGames(Action<string, string?, string?> addDir)
+    {
+        string[] paths = [@"SOFTWARE\WOW6432Node\GOG.com\Games", @"SOFTWARE\GOG.com\Games"];
+        foreach (string keyPath in paths)
+        {
+            try
+            {
+                using RegistryKey? baseKey = Registry.LocalMachine.OpenSubKey(keyPath, writable: false);
+                if (baseKey is null)
+                {
+                    continue;
+                }
+
+                foreach (string sub in baseKey.GetSubKeyNames())
+                {
+                    using RegistryKey? gameKey = baseKey.OpenSubKey(sub, writable: false);
+                    string? gamePath = gameKey?.GetValue("path") as string;
+                    string? gameName = gameKey?.GetValue("gameName") as string;
+                    addDir("GOG", gamePath, gameName);
+                }
+            }
+            catch
+            {
+                // 无 GOG 安装或无权限时忽略。
+            }
+        }
+    }
+
+    // 扫描各本地固定磁盘根目录下的 XboxGames（Xbox App / PC Game Pass）以及 ModifiableWindowsApps。
+    private static void ScanXboxGames(Action<string, string?, string?> addDir)
+    {
+        try
+        {
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                {
+                    continue;
+                }
+
+                string xboxDir = Path.Combine(drive.RootDirectory.FullName, "XboxGames");
+                addDir("Xbox", xboxDir, null);
+            }
+        }
+        catch
+        {
+            // 忽略磁盘枚举异常。
+        }
+
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (!string.IsNullOrWhiteSpace(programFiles))
+        {
+            addDir("Xbox", Path.Combine(programFiles, "ModifiableWindowsApps"), null);
+        }
+    }
+
+    // 扫描各盘根目录下的 Riot Games（排除 Riot Client 子目录）以及 RiotClientInstalls.json 同级目录。
+    private static void ScanRiotGames(Action<string, string?, string?> addDir)
+    {
+        void AddRiotRoot(string riotRoot)
+        {
+            if (!Directory.Exists(riotRoot))
+            {
+                return;
+            }
+
+            try
+            {
+                string rootName = Path.GetFileName(riotRoot.TrimEnd('\\', '/'));
+                // 若父目录本身已是单个游戏目录（如国服 WeGame 下的 "f:\wegameapps\英雄联盟"），整体收录为一条记录，避免拆分出缓存子目录。
+                if (!string.Equals(rootName, "Riot Games", StringComparison.OrdinalIgnoreCase))
+                {
+                    addDir("Riot", riotRoot, rootName);
+                    return;
+                }
+
+                foreach (string subDir in Directory.EnumerateDirectories(riotRoot))
+                {
+                    string name = Path.GetFileName(subDir.TrimEnd('\\', '/'));
+                    if (string.Equals(name, "Riot Client", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(name, "Riot Client Data", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    addDir("Riot", subDir, name);
+                }
+            }
+            catch
+            {
+                // 忽略单目录枚举失败。
+            }
+        }
+
+        try
+        {
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                {
+                    continue;
+                }
+
+                AddRiotRoot(Path.Combine(drive.RootDirectory.FullName, "Riot Games"));
+            }
+        }
+        catch
+        {
+            // 忽略磁盘枚举异常。
+        }
+
+        const string installsJson = @"C:\ProgramData\Riot Games\RiotClientInstalls.json";
+        if (File.Exists(installsJson))
+        {
+            try
+            {
+                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(installsJson));
+                if (doc.RootElement.TryGetProperty("rc_default", out JsonElement rcEl) && rcEl.ValueKind == JsonValueKind.String)
+                {
+                    string? rcPath = rcEl.GetString();
+                    string? rcDir = string.IsNullOrWhiteSpace(rcPath) ? null : Path.GetDirectoryName(rcPath);
+                    string? parent = string.IsNullOrWhiteSpace(rcDir) ? null : Path.GetDirectoryName(rcDir);
+                    if (!string.IsNullOrWhiteSpace(parent))
+                    {
+                        AddRiotRoot(parent);
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略配置解析失败。
+            }
+        }
+    }
+
+    // 扫描各磁盘 Amazon Games\Library 与用户目录下的 itch.io 游戏库。
+    private static void ScanAmazonAndItch(Action<string, string?, string?> addDir)
+    {
+        try
+        {
+            foreach (DriveInfo drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady)
+                {
+                    continue;
+                }
+
+                addDir("Amazon", Path.Combine(drive.RootDirectory.FullName, "Amazon Games", "Library"), null);
+            }
+        }
+        catch
+        {
+            // 忽略磁盘枚举异常。
+        }
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            addDir("itch.io", Path.Combine(userProfile, "itch", "games"), null);
+        }
+
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData))
+        {
+            addDir("itch.io", Path.Combine(appData, "itch", "apps"), null);
+        }
+    }
+
     // 扫描 Ubisoft Connect 已安装游戏注册表子项。
     private static void ScanUbisoftGames(Action<string, string?, string?> addDir)
     {
@@ -425,6 +605,13 @@ internal static partial class GameLibraryScanner
                             string p when p.Contains("Rockstar", StringComparison.OrdinalIgnoreCase) => "Rockstar",
                             string p when p.Contains("Blizzard", StringComparison.OrdinalIgnoreCase) => "BattleNet",
                             string p when p.Contains("Electronic Arts", StringComparison.OrdinalIgnoreCase) => "EA",
+                            string p when p.Contains("HoYoverse", StringComparison.OrdinalIgnoreCase) ||
+                                          p.Contains("Cognosphere", StringComparison.OrdinalIgnoreCase) ||
+                                          p.Contains("miHoYo", StringComparison.OrdinalIgnoreCase) ||
+                                          p.Contains("米哈游", StringComparison.OrdinalIgnoreCase) => "HoYoPlay",
+                            string p when p.Contains("Wargaming", StringComparison.OrdinalIgnoreCase) => "Wargaming",
+                            string p when p.Contains("Gaijin", StringComparison.OrdinalIgnoreCase) => "Gaijin",
+                            string p when p.Contains("Riot Games", StringComparison.OrdinalIgnoreCase) => "Riot",
                             _ => null
                         };
 

@@ -208,6 +208,91 @@ public sealed class GameDetectorTests : IDisposable
         Assert.Equal("llogs:main", hit.Source);
     }
 
+    /// <summary>
+    /// 验证二级弹窗启动器（CDPR REDlauncher、Paradox、Riot、米哈游、Wargaming）与常见桌面软件均会被过滤。
+    /// </summary>
+    [Fact]
+    public void DetectActiveGames_FiltersSecondaryLaunchersAndNonGameApps()
+    {
+        GameLibraryCatalog catalog = new(
+            [new GameLibraryEntry("Steam", @"D:\Game\Steam\steamapps\common\")],
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            DateTimeOffset.UtcNow);
+
+        List<RunningProcessInfo> procs =
+        [
+            new(400, "REDlauncher.exe", @"D:\Game\Steam\steamapps\common\Cyberpunk 2077\REDlauncher.exe"),
+            new(401, "dowser.exe", @"D:\Game\Steam\steamapps\common\Stellaris\dowser.exe"),
+            new(402, "Paradox Launcher.exe", @"D:\Game\Steam\steamapps\common\Stellaris\Paradox Launcher.exe"),
+            new(403, "RiotClientServices.exe", @"C:\Riot Games\Riot Client\RiotClientServices.exe"),
+            new(404, "HYP.exe", @"C:\Program Files\HoYoPlay\HYP.exe"),
+            new(405, "wgc.exe", @"C:\Program Files (x86)\Wargaming.net\GameCenter\wgc.exe"),
+            new(406, "chrome.exe", @"D:\Apps\Browser\chrome.exe"),
+            new(407, "rider64.exe", @"D:\Apps\IDE\rider64.exe")
+        ];
+
+        HashSet<uint> allVisible = [400, 401, 402, 403, 404, 405, 406, 407];
+        List<DetectedGameProcess> detected = GameProcessDetector.DetectActiveGames(procs, catalog, new AppConfig(), allVisible, null);
+
+        Assert.Empty(detected);
+    }
+
+    /// <summary>
+    /// 验证非平台本地单机游戏在拥有可见窗口时可通过 Unity / Unreal / 游戏 SDK 目录指纹零配置识别，
+    /// 而无可见窗口的后台辅助进程不会被误报。
+    /// </summary>
+    [Fact]
+    public void DetectActiveGames_HeuristicallyDetectsLocalUnityAndUnrealAndSdkGames_OnlyWhenVisible()
+    {
+        string unityDir = Path.Combine(_tempDir, "LocalUnityGame");
+        string sdkDir = Path.Combine(_tempDir, "LocalSdkGame", "Binaries", "Win64");
+        string ueDir = Path.Combine(_tempDir, "LocalUeGame", "Binaries", "Win64");
+        Directory.CreateDirectory(unityDir);
+        Directory.CreateDirectory(sdkDir);
+        Directory.CreateDirectory(ueDir);
+
+        File.WriteAllText(Path.Combine(unityDir, "UnityPlayer.dll"), "stub");
+        File.WriteAllText(Path.Combine(sdkDir, "steam_api64.dll"), "stub");
+
+        GameLibraryCatalog catalog = new([], new HashSet<string>(StringComparer.OrdinalIgnoreCase), DateTimeOffset.UtcNow);
+        List<RunningProcessInfo> procs =
+        [
+            new(501, "MyUnityGame.exe", Path.Combine(unityDir, "MyUnityGame.exe")),
+            new(502, "HiddenUnityService.exe", Path.Combine(unityDir, "HiddenUnityService.exe")),
+            new(503, "CoolGame.exe", Path.Combine(sdkDir, "CoolGame.exe")),
+            new(504, "AwesomeGame-Win64-Shipping.exe", Path.Combine(ueDir, "AwesomeGame-Win64-Shipping.exe"))
+        ];
+
+        HashSet<uint> visiblePids = [501, 503, 504];
+        List<DetectedGameProcess> detected = GameProcessDetector.DetectActiveGames(procs, catalog, new AppConfig(), visiblePids, null);
+
+        Assert.Equal(3, detected.Count);
+        Assert.Contains(detected, g => g.ProcessId == 501 && g.MatchSource == "local-engine:Unity");
+        Assert.Contains(detected, g => g.ProcessId == 503 && g.MatchSource == "local-engine:GameSDK");
+        Assert.Contains(detected, g => g.ProcessId == 504 && g.MatchSource == "local-engine:Unreal");
+    }
+
+    /// <summary>
+    /// 验证独占全屏 Direct3D 前台进程能识别任意本地全屏游戏，且不会误报浏览器等桌面软件。
+    /// </summary>
+    [Fact]
+    public void DetectActiveGames_DetectsExclusiveFullscreenD3dLocalGame()
+    {
+        GameLibraryCatalog catalog = new([], new HashSet<string>(StringComparer.OrdinalIgnoreCase), DateTimeOffset.UtcNow);
+        List<RunningProcessInfo> procs =
+        [
+            new(601, "RetroEmulator.exe", @"D:\Emulators\PCSX2\RetroEmulator.exe"),
+            new(602, "chrome.exe", @"D:\Browser\chrome.exe")
+        ];
+
+        List<DetectedGameProcess> gameHit = GameProcessDetector.DetectActiveGames(procs, catalog, new AppConfig(), null, 601);
+        Assert.Single(gameHit);
+        Assert.Equal("local-fullscreen:D3D", gameHit[0].MatchSource);
+
+        List<DetectedGameProcess> browserIgnored = GameProcessDetector.DetectActiveGames(procs, catalog, new AppConfig(), null, 602);
+        Assert.Empty(browserIgnored);
+    }
+
     public void Dispose()
     {
         try
