@@ -200,6 +200,71 @@ public sealed class LlogsScannerTests : IDisposable
         Assert.Equal(secondToken, hit2.Token);
     }
 
+    /// <summary>
+    /// 验证追加写场景下增量尾扫（向前保留 64 KiB 重叠）若未命中新 Token，仍会保留此前缓存的历史命中记录。
+    /// </summary>
+    [Fact]
+    public void ExtractLatestToken_AppendOnlyWithoutNewToken_PreservesCachedHit()
+    {
+        LlogsScanner.ClearCacheForTests();
+        const string originalToken = "OriginalKeepToken_123456789";
+        string sockFile = Path.Combine(_tempDir, "socket-2026-12-19.log");
+
+        File.WriteAllText(
+            sockFile,
+            $"[1][2026-12-19 12:00:00.000] [info] [socket]: send message {{\"method\":100014,\"param\":{{\"token\":\"{originalToken}\"}},\"id\":1}}\n",
+            Encoding.UTF8);
+
+        LogTokenHit? hit1 = LlogsScanner.ExtractLatestToken([_tempDir]);
+        Assert.NotNull(hit1);
+        Assert.Equal(originalToken, hit1.Token);
+
+        // 追加超过 80 KiB 的无关 socket 心跳行，确保原 Token 已在增量扫描窗口之外。
+        StringBuilder noise = new(90 * 1024);
+        string heartbeat = $"[1][2026-12-19 12:01:00.000] [info] heartbeat {new string('h', 256)}\n";
+        for (int i = 0; i < 320; i++)
+        {
+            noise.Append(heartbeat);
+        }
+
+        File.AppendAllText(sockFile, noise.ToString(), Encoding.UTF8);
+
+        LogTokenHit? hit2 = LlogsScanner.ExtractLatestToken([_tempDir]);
+        Assert.NotNull(hit2);
+        Assert.Equal(originalToken, hit2.Token);
+    }
+
+    /// <summary>
+    /// 验证大型无关 socket 日志经字节级过滤返回 null 后，末尾追加包含 100014 的新行可被增量尾扫准确命中。
+    /// </summary>
+    [Fact]
+    public void ExtractLatestToken_LargeSocketFileWithoutKeyword_ThenAppendToken_HitsNewToken()
+    {
+        LlogsScanner.ClearCacheForTests();
+        const string freshToken = "FreshSocketToken_9876543210";
+        string sockFile = Path.Combine(_tempDir, "socket-2026-12-19.log");
+
+        StringBuilder noise = new(160 * 1024);
+        string longLine = $"[2][2026-12-19 12:10:00.000] [info] payload {new string('p', 512)}\n";
+        for (int i = 0; i < 300; i++)
+        {
+            noise.Append(longLine);
+        }
+
+        File.WriteAllText(sockFile, noise.ToString(), Encoding.UTF8);
+        Assert.Null(LlogsScanner.ExtractLatestToken([_tempDir]));
+
+        File.AppendAllText(
+            sockFile,
+            $"[2][2026-12-19 12:15:00.000] [info] [socket]: send message {{\"method\":100014,\"param\":{{\"token\":\"{freshToken}\"}},\"id\":2}}\n",
+            Encoding.UTF8);
+
+        LogTokenHit? hit = LlogsScanner.ExtractLatestToken([_tempDir]);
+        Assert.NotNull(hit);
+        Assert.Equal(freshToken, hit.Token);
+        Assert.Equal("llogs:socket", hit.Source);
+    }
+
     public void Dispose()
     {
         try

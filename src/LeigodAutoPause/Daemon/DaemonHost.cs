@@ -1,3 +1,4 @@
+using System.Runtime;
 using LeigodAutoPause.Api;
 using LeigodAutoPause.Config;
 using LeigodAutoPause.Games;
@@ -21,6 +22,10 @@ internal sealed class DaemonHost : IDisposable
     private static readonly TimeSpan GameCatalogRefreshInterval = TimeSpan.FromMinutes(10);
     // 游戏监控处于空闲态（未检测到游戏）时的检测间隔：降频至 4 秒降低后台 CPU 唤醒；游戏中与宽限倒计时期间仍保持 2 秒。
     private static readonly TimeSpan IdleGameWatchInterval = TimeSpan.FromSeconds(4);
+    // 托管堆水位巡检间隔（2 分钟），防止突发扫描后 GC 区域长期滞留。
+    private static readonly TimeSpan MemoryTrimCheckInterval = TimeSpan.FromMinutes(2);
+    // 触发压缩冷回收的托管堆阈值（3 MiB）：超过该值时执行一次 Gen2/LOH 压缩并归还空闲页给操作系统。
+    private const long ManagedHeapTrimThresholdBytes = 3 * 1024 * 1024;
     // 降级态检查 main-*.log 中近期手动暂停记录时的最大回溯窗口。
     private static readonly TimeSpan ManualPauseLookback = TimeSpan.FromMinutes(5);
 
@@ -79,6 +84,8 @@ internal sealed class DaemonHost : IDisposable
     private DateTimeOffset _lastGameWatchUtc = DateTimeOffset.MinValue;
     // 标记启动冷路径完成后是否已执行过一次工作集收缩。
     private bool _initialMemoryTrimmed;
+    // 最近一次执行托管堆水位巡检的 UTC 时间。
+    private DateTimeOffset _lastMemoryTrimCheckUtc = DateTimeOffset.MinValue;
 
     /// <summary>
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
@@ -246,7 +253,16 @@ internal sealed class DaemonHost : IDisposable
             if (!_initialMemoryTrimmed)
             {
                 _initialMemoryTrimmed = true;
+                _lastMemoryTrimCheckUtc = nowUtc;
                 TrimWorkingSetAfterColdWork();
+            }
+            else if ((nowUtc - _lastMemoryTrimCheckUtc) >= MemoryTrimCheckInterval)
+            {
+                _lastMemoryTrimCheckUtc = nowUtc;
+                if (GC.GetTotalMemory(forceFullCollection: false) >= ManagedHeapTrimThresholdBytes)
+                {
+                    TrimWorkingSetAfterColdWork();
+                }
             }
 
             if (_deferredReminderWaitingUnlock && !IsDesktopLockedOrAbsent())
@@ -636,10 +652,11 @@ internal sealed class DaemonHost : IDisposable
     private bool ShouldSkipGameCandidate(ReadOnlySpan<char> exeNameSpan) =>
         GameProcessDetector.ShouldSkipProcessName(exeNameSpan, _userIgnoredExeSet, _userCustomExeSet);
 
-    // 在启动初始化或 10 分钟低频全盘扫描结束后温和回收冷内存页，降低任务管理器常驻工作集。
+    // 在启动初始化、10 分钟低频全盘扫描或托管堆超阈值时执行强制压缩回收并归还冷页给操作系统。
     private static void TrimWorkingSetAfterColdWork()
     {
-        GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         NativeMethods.TrimCurrentProcessWorkingSet();
     }
 

@@ -60,6 +60,8 @@ internal static partial class LlogsScanner
     private const int MaxCarryLineBytes = 256 * 1024;
     // 单文件 Token 扫描元数据缓存容量上限，防止长期运行后字典无限增长。
     private const int MaxTokenFileCacheEntries = 128;
+    // 针对原始 UTF-8 字节行的零分配预过滤委托：仅在返回 true 时才将字节解码为托管 string。
+    private delegate bool RawLinePredicate(ReadOnlySpan<byte> utf8Line);
     // 合法 account_token 的保守字符长度区间（实测 PC 端为 27 位，预留升级余量）。
     private const int MinTokenLength = 16;
     private const int MaxTokenLength = 128;
@@ -105,9 +107,25 @@ internal static partial class LlogsScanner
         }
 
         // 分别从 HTTP、Socket 与 Main 三路日志提取各自最新的一条记录，再按时间戳择新。
-        LogTokenHit? bestHttp = ScanLatestInPattern(dirs, "http-*.log", "llogs:http", TryExtractHttpToken);
-        LogTokenHit? bestSocket = ScanLatestInPattern(dirs, "socket-*.log", "llogs:socket", TryExtractSocketToken);
-        LogTokenHit? bestMain = ScanLatestInPattern(dirs, "main-*.log", "llogs:main", TryExtractMainToken);
+        // 每路均先在原始 UTF-8 字节层做 SIMD/ASCII 零分配过滤，不匹配的行绝不调用 UTF8.GetString。
+        LogTokenHit? bestHttp = ScanLatestInPattern(
+            dirs,
+            "http-*.log",
+            "llogs:http",
+            static line => ContainsAsciiIgnoreCase(line, "account_token="u8),
+            TryExtractHttpToken);
+        LogTokenHit? bestSocket = ScanLatestInPattern(
+            dirs,
+            "socket-*.log",
+            "llogs:socket",
+            static line => line.IndexOf("100014"u8) >= 0,
+            TryExtractSocketToken);
+        LogTokenHit? bestMain = ScanLatestInPattern(
+            dirs,
+            "main-*.log",
+            "llogs:main",
+            static line => ContainsAsciiIgnoreCase(line, "account_token"u8),
+            TryExtractMainToken);
 
         LogTokenHit? best = bestHttp;
         if (bestSocket is not null && (best is null || bestSocket.TimestampUtc > best.TimestampUtc))
@@ -135,7 +153,12 @@ internal static partial class LlogsScanner
             DateTimeOffset fileWriteUtc = new(meta.LastWriteUtc, TimeSpan.Zero);
             AccelerationStatusSnapshot? resolved = null;
 
-            ForEachTailLineReverse(meta.Path, line =>
+            ForEachTailLineReverse(
+                meta.Path,
+                minScanOffset: 0,
+                static rawLine => ContainsAsciiIgnoreCase(rawLine, "accelerating-status-change"u8) ||
+                                  ContainsAsciiIgnoreCase(rawLine, "handle destroy"u8),
+                line =>
             {
                 if (line.Contains(HandleDestroyKeyword, StringComparison.OrdinalIgnoreCase))
                 {
@@ -236,7 +259,11 @@ internal static partial class LlogsScanner
             }
 
             bool found = false;
-            ForEachTailLineReverse(meta.Path, line =>
+            ForEachTailLineReverse(
+                meta.Path,
+                minScanOffset: 0,
+                static rawLine => ContainsAsciiIgnoreCase(rawLine, "pause-user-time"u8),
+                line =>
             {
                 if (!line.Contains(ManualPauseKeyword, StringComparison.OrdinalIgnoreCase))
                 {
@@ -323,12 +350,14 @@ internal static partial class LlogsScanner
     }
 
     /// <summary>
-    /// 遍历某类日志文件（按最新写入倒序），结合文件元数据缓存与早停策略找出时间戳最新的一条 Token 命中记录。
+    /// 遍历某类日志文件（按最新写入倒序），结合文件元数据缓存、追加写增量尾扫、字节级零分配过滤与早停策略，
+    /// 找出时间戳最新的一条 Token 命中记录。
     /// </summary>
     private static LogTokenHit? ScanLatestInPattern(
         IReadOnlyList<string> dirs,
         string searchPattern,
         string sourceName,
+        RawLinePredicate rawLineFilter,
         Func<string, string?> extractor)
     {
         LogTokenHit? best = null;
@@ -346,47 +375,57 @@ internal static partial class LlogsScanner
 
             string cacheKey = $"{sourceName}|{meta.Path}";
             long writeTicks = meta.LastWriteUtc.Ticks;
-            LogTokenHit? fileHit = null;
-            bool cacheMatched = false;
+            TokenFileCacheEntry cachedEntry = default;
+            bool hasEntry = false;
 
             lock (TokenFileCacheGate)
             {
-                if (TokenFileCache.TryGetValue(cacheKey, out TokenFileCacheEntry entry) &&
-                    entry.Length == meta.Length &&
-                    entry.LastWriteTicksUtc == writeTicks)
-                {
-                    fileHit = entry.Hit;
-                    cacheMatched = true;
-                }
+                hasEntry = TokenFileCache.TryGetValue(cacheKey, out cachedEntry);
             }
 
-            if (!cacheMatched)
+            // 完全未变化：直接复用缓存结果，零磁盘 I/O 与零内存分配。
+            if (hasEntry && cachedEntry.Length == meta.Length && cachedEntry.LastWriteTicksUtc == writeTicks)
             {
-                // 缓存未命中时采用 64 KiB 零 LOH 倒序分块流式扫描，首条命中即为该文件最新记录并立即停读。
-                ForEachTailLineReverse(meta.Path, line =>
+                if (cachedEntry.Hit is not null && (best is null || cachedEntry.Hit.TimestampUtc > best.TimestampUtc))
                 {
-                    string? token = extractor(line);
-                    if (token is null)
-                    {
-                        return false;
-                    }
-
-                    DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsed)
-                        ? parsed
-                        : fileWriteUtc;
-                    fileHit = new LogTokenHit(token, sourceName, tsUtc, meta.Path);
-                    return true;
-                });
-
-                lock (TokenFileCacheGate)
-                {
-                    if (TokenFileCache.Count >= MaxTokenFileCacheEntries && !TokenFileCache.ContainsKey(cacheKey))
-                    {
-                        TokenFileCache.Clear();
-                    }
-
-                    TokenFileCache[cacheKey] = new TokenFileCacheEntry(meta.Length, writeTicks, fileHit);
+                    best = cachedEntry.Hit;
                 }
+
+                continue;
+            }
+
+            // 典型的滚动日志追加场景：仅增量倒序扫描新增尾部（向前留 64 KiB 重叠以覆盖实测最大 35,720 字节单行跨界）。
+            // 若文件被截断重建或同长改写，则回退为全量扫描（minScanOffset = 0）。
+            bool isAppendOnly = hasEntry && meta.Length > cachedEntry.Length;
+            long minScanOffset = isAppendOnly ? Math.Max(0L, cachedEntry.Length - ReverseChunkSizeBytes) : 0L;
+            LogTokenHit? newHit = null;
+
+            ForEachTailLineReverse(meta.Path, minScanOffset, rawLineFilter, line =>
+            {
+                string? token = extractor(line);
+                if (token is null)
+                {
+                    return false;
+                }
+
+                DateTimeOffset tsUtc = TryParseLogLineTimestampUtc(line, out DateTimeOffset parsed)
+                    ? parsed
+                    : fileWriteUtc;
+                newHit = new LogTokenHit(token, sourceName, tsUtc, meta.Path);
+                return true;
+            });
+
+            // 增量尾扫未命中新 Token 时保留历史命中记录；全量扫描则以本次结果为准。
+            LogTokenHit? fileHit = newHit ?? (isAppendOnly ? cachedEntry.Hit : null);
+
+            lock (TokenFileCacheGate)
+            {
+                if (TokenFileCache.Count >= MaxTokenFileCacheEntries && !TokenFileCache.ContainsKey(cacheKey))
+                {
+                    TokenFileCache.Clear();
+                }
+
+                TokenFileCache[cacheKey] = new TokenFileCacheEntry(meta.Length, writeTicks, fileHit);
             }
 
             if (fileHit is not null && (best is null || fileHit.TimestampUtc > best.TimestampUtc))
@@ -554,12 +593,20 @@ internal static partial class LlogsScanner
 
     /// <summary>
     /// 使用 <see cref="FileShare.ReadWrite"/> 与 <see cref="FileShare.Delete"/> 共享模式，
-    /// 通过 64 KiB 租用缓冲区从文件尾部向前倒序逐行扫描（最多回溯 <see cref="MaxTailBytes"/>），
-    /// 避免整文件读入大对象堆（LOH）；回调 <paramref name="onLine"/> 返回 true 时立即停止读取。
+    /// 通过双 64 KiB 租用缓冲区从文件尾部向前倒序扫描至 <paramref name="minScanOffset"/>（同时受 <see cref="MaxTailBytes"/> 限制）。
+    /// 每行先经 <paramref name="rawLineFilter"/> 在原始 UTF-8 字节层预过滤，仅命中行才解码为托管字符串；
+    /// 回调 <paramref name="onLine"/> 返回 true 时立即停止读取。
     /// </summary>
-    private static void ForEachTailLineReverse(string filePath, Func<string, bool> onLine)
+    private static void ForEachTailLineReverse(
+        string filePath,
+        long minScanOffset,
+        RawLinePredicate? rawLineFilter,
+        Func<string, bool> onLine)
     {
         byte[] chunk = ArrayPool<byte>.Shared.Rent(ReverseChunkSizeBytes);
+        byte[] carryBuf = ArrayPool<byte>.Shared.Rent(ReverseChunkSizeBytes);
+        int carryLen = 0;
+
         try
         {
             // 第一阶段：以共享只读方式打开文件，确保不阻断雷神写入或滚动轮转。
@@ -576,12 +623,11 @@ internal static partial class LlogsScanner
                 return;
             }
 
-            long minPos = Math.Max(0L, fileLength - MaxTailBytes);
+            long tailWindowFloor = Math.Max(0L, fileLength - MaxTailBytes);
+            long minPos = Math.Clamp(minScanOffset, tailWindowFloor, fileLength);
             long pos = fileLength;
-            // 保存跨块未完结行的后半段原始 UTF-8 字节（始终保持正向顺序）。
-            byte[] carry = [];
 
-            // 第二阶段：从文件末尾逐块向前 Seek 读取，按换行符 0x0A 逆序切分完整文本行。
+            // 第二阶段：从文件末尾逐块向前 Seek 读取，按换行符 0x0A 逆序切分完整文本行，全程零 new byte[] 分配。
             while (pos > minPos)
             {
                 int toRead = (int)Math.Min(ReverseChunkSizeBytes, pos - minPos);
@@ -604,47 +650,55 @@ internal static partial class LlogsScanner
 
                     int segStart = i + 1;
                     bool isFileStartLine = pos == 0 && segStart == 0;
-                    string? line = DecodeCombinedLine(chunk.AsSpan(segStart, segEnd - segStart), carry, isFileStartLine);
-                    carry = [];
+                    bool shouldStop = TryEmitCombinedLine(
+                        chunk.AsSpan(segStart, segEnd - segStart),
+                        carryBuf.AsSpan(0, carryLen),
+                        isFileStartLine,
+                        rawLineFilter,
+                        onLine);
+                    carryLen = 0;
                     segEnd = i;
 
-                    if (line is not null && onLine(line))
+                    if (shouldStop)
                     {
                         return;
                     }
                 }
 
-                // 将当前块开头尚未遇到换行符的字节前置拼接到 carry，等待与上一块末尾合并。
+                // 将当前块开头尚未遇到换行符的字节前置复制到复用的 carryBuf，等待与上一块末尾合并。
                 if (segEnd > 0)
                 {
                     ReadOnlySpan<byte> prefix = chunk.AsSpan(0, segEnd);
-                    if (prefix.Length + carry.Length > MaxCarryLineBytes)
+                    int needed = prefix.Length + carryLen;
+                    if (needed > MaxCarryLineBytes)
                     {
-                        // 极端超长无换行内容直接丢弃过旧残片，防止持续堆积占用堆内存。
-                        carry = [];
-                    }
-                    else if (carry.Length == 0)
-                    {
-                        carry = prefix.ToArray();
+                        // 极端超长无换行内容直接丢弃残片，防止持续堆积占用内存。
+                        carryLen = 0;
                     }
                     else
                     {
-                        byte[] merged = new byte[prefix.Length + carry.Length];
-                        prefix.CopyTo(merged);
-                        carry.CopyTo(merged.AsSpan(prefix.Length));
-                        carry = merged;
+                        if (needed > carryBuf.Length)
+                        {
+                            byte[] grown = ArrayPool<byte>.Shared.Rent(needed);
+                            carryBuf.AsSpan(0, carryLen).CopyTo(grown.AsSpan(prefix.Length));
+                            ArrayPool<byte>.Shared.Return(carryBuf);
+                            carryBuf = grown;
+                        }
+                        else if (carryLen > 0)
+                        {
+                            carryBuf.AsSpan(0, carryLen).CopyTo(carryBuf.AsSpan(prefix.Length));
+                        }
+
+                        prefix.CopyTo(carryBuf);
+                        carryLen = needed;
                     }
                 }
             }
 
-            // 第三阶段：仅当回溯抵达文件绝对起始偏移 0 时才输出首行；否则丢弃 4 MiB 窗口头部截断残片。
-            if (minPos == 0 && carry.Length > 0)
+            // 第三阶段：仅当回溯抵达文件绝对起始偏移 0 时才输出首行；否则丢弃扫描窗口头部截断残片。
+            if (minPos == 0 && carryLen > 0)
             {
-                string? firstLine = DecodeCombinedLine(carry, [], stripUtf8Bom: true);
-                if (firstLine is not null)
-                {
-                    _ = onLine(firstLine);
-                }
+                _ = TryEmitCombinedLine(carryBuf.AsSpan(0, carryLen), [], stripUtf8Bom: true, rawLineFilter, onLine);
             }
         }
         catch
@@ -654,6 +708,7 @@ internal static partial class LlogsScanner
         finally
         {
             ArrayPool<byte>.Shared.Return(chunk);
+            ArrayPool<byte>.Shared.Return(carryBuf);
         }
     }
 
@@ -675,20 +730,31 @@ internal static partial class LlogsScanner
         return totalRead;
     }
 
-    // 将当前块切片与跨块 carry 合并为 UTF-8 字符串，自动剥离行尾 '\r' 与文件首部 UTF-8 BOM；空行返回 null。
-    private static string? DecodeCombinedLine(ReadOnlySpan<byte> head, ReadOnlySpan<byte> tail, bool stripUtf8Bom)
+    // 先在原始 UTF-8 字节层做零分配过滤；仅当命中过滤条件时才解码为 string 并调用 onLine。
+    // 返回 true 表示上层已命中目标并请求立即停止扫描。
+    private static bool TryEmitCombinedLine(
+        ReadOnlySpan<byte> head,
+        ReadOnlySpan<byte> tail,
+        bool stripUtf8Bom,
+        RawLinePredicate? rawLineFilter,
+        Func<string, bool> onLine)
     {
         int totalLen = head.Length + tail.Length;
         if (totalLen == 0)
         {
-            return null;
+            return false;
         }
 
-        // 若没有跨块拼接，直接基于 Span 原地解码，零额外字节拷贝。
+        // 无跨块拼接时直接基于 Span 原地过滤与按需解码，零额外字节拷贝。
         if (tail.Length == 0)
         {
             ReadOnlySpan<byte> slice = TrimBomAndTrailingCr(head, stripUtf8Bom);
-            return slice.IsEmpty ? null : Encoding.UTF8.GetString(slice);
+            if (slice.IsEmpty || (rawLineFilter is not null && !rawLineFilter(slice)))
+            {
+                return false;
+            }
+
+            return onLine(Encoding.UTF8.GetString(slice));
         }
 
         byte[]? rented = null;
@@ -701,7 +767,12 @@ internal static partial class LlogsScanner
             head.CopyTo(buffer);
             tail.CopyTo(buffer[head.Length..]);
             ReadOnlySpan<byte> slice = TrimBomAndTrailingCr(buffer, stripUtf8Bom);
-            return slice.IsEmpty ? null : Encoding.UTF8.GetString(slice);
+            if (slice.IsEmpty || (rawLineFilter is not null && !rawLineFilter(slice)))
+            {
+                return false;
+            }
+
+            return onLine(Encoding.UTF8.GetString(slice));
         }
         finally
         {
@@ -710,6 +781,70 @@ internal static partial class LlogsScanner
                 ArrayPool<byte>.Shared.Return(rented);
             }
         }
+    }
+
+    // 零分配 ASCII 忽略大小写子串查找：利用 SIMD IndexOfAny 快速定位首字节，再按位折叠比对剩余字符。
+    // 前置约束：asciiNeedle 必须为纯小写或非字母 ASCII 字节序列（例如 "account_token="u8）。
+    private static bool ContainsAsciiIgnoreCase(ReadOnlySpan<byte> haystack, ReadOnlySpan<byte> asciiNeedle)
+    {
+        int needleLen = asciiNeedle.Length;
+        if (needleLen == 0)
+        {
+            return true;
+        }
+
+        if (haystack.Length < needleLen)
+        {
+            return false;
+        }
+
+        byte firstLower = asciiNeedle[0];
+        bool firstIsLetter = firstLower is >= (byte)'a' and <= (byte)'z';
+        byte firstUpper = firstIsLetter ? (byte)(firstLower & 0xDF) : firstLower;
+
+        int searchOffset = 0;
+        int lastStart = haystack.Length - needleLen;
+        while (searchOffset <= lastStart)
+        {
+            ReadOnlySpan<byte> window = haystack[searchOffset..(lastStart + 1)];
+            int relIdx = firstIsLetter
+                ? window.IndexOfAny(firstLower, firstUpper)
+                : window.IndexOf(firstLower);
+            if (relIdx < 0)
+            {
+                return false;
+            }
+
+            int start = searchOffset + relIdx;
+            bool matched = true;
+            for (int j = 1; j < needleLen; j++)
+            {
+                byte expected = asciiNeedle[j];
+                byte actual = haystack[start + j];
+                if (expected is >= (byte)'a' and <= (byte)'z')
+                {
+                    if ((byte)(actual | 0x20) != expected)
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                else if (actual != expected)
+                {
+                    matched = false;
+                    break;
+                }
+            }
+
+            if (matched)
+            {
+                return true;
+            }
+
+            searchOffset = start + 1;
+        }
+
+        return false;
     }
 
     // 去除可选的文件首部 UTF-8 BOM（EF BB BF）与末尾回车符 '\r'。
