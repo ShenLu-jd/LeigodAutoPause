@@ -46,8 +46,10 @@ internal sealed class DaemonHost : IDisposable
     private volatile bool _tokenMarkedExpired;
     // 最近一次触发 llogs Token 扫描的 UTC 时间（MinValue 表示需立即扫描）。
     private DateTimeOffset _lastTokenSyncUtc = DateTimeOffset.MinValue;
-    // 防止睡眠唤醒与冷启动恢复同时并发执行的原子重入闸门（0=空闲，1=恢复中）。
+    // 防止睡眠唤醒、解锁与冷启动恢复同时并发执行的原子重入闸门（0=空闲，1=恢复中）。
     private int _resumeRecoveryGate;
+    // 标记唤醒/开机时因锁屏或桌面未就绪而暂缓了未暂停强提醒，待解锁桌面后再补弹并清空标记。
+    private volatile bool _deferredReminderWaitingUnlock;
 
     /// <summary>
     /// 装配守护运行所需的核心组件（此时尚未启动消息窗口与监测循环）。
@@ -65,7 +67,8 @@ internal sealed class DaemonHost : IDisposable
             OnSystemSuspendOrShutdown,
             () => _ = RecoverPendingSessionAsync("resume", _cts.Token),
             () => _cts.Cancel(),
-            logger);
+            logger,
+            () => _ = RecoverPendingSessionAsync("unlock", _cts.Token));
     }
 
     /// <summary>
@@ -161,6 +164,11 @@ internal sealed class DaemonHost : IDisposable
             {
                 _logger.Info("检测到 leigod.exe 退出");
                 HandleLeigodExit(ct);
+            }
+
+            if (_deferredReminderWaitingUnlock && !IsDesktopLockedOrAbsent())
+            {
+                _ = RecoverPendingSessionAsync("desktop-ready", ct);
             }
 
             wasRunning = isRunning;
@@ -320,8 +328,8 @@ internal sealed class DaemonHost : IDisposable
     }
 
     /// <summary>
-    /// 在冷启动或睡眠/休眠唤醒后延迟约 2.5 秒检查遗留会话状态：
-    /// 自动补停因断网/断电未完成的暂停任务；若无有效 Token，则弹出包含已过去时长的强提醒。
+    /// 在冷启动、睡眠/休眠唤醒或桌面解锁后检查遗留会话状态：
+    /// 有 Token 时立即自动补停（不受锁屏影响）；需要弹出可见警告气泡时若处于锁屏状态，则暂缓并保留 <c>session.json</c>，待解锁桌面后再补弹。
     /// </summary>
     private async Task RecoverPendingSessionAsync(string trigger, CancellationToken ct)
     {
@@ -332,21 +340,28 @@ internal sealed class DaemonHost : IDisposable
 
         try
         {
-            // 等待网络与桌面托盘就绪后再补停或弹通知，避免冷启动瞬间气泡丢失。
-            await Task.Delay(2500, ct).ConfigureAwait(false);
+            // 冷启动/唤醒稍等网络与托盘就绪；解锁后短等 1.5s 让显示器点亮稳定；兜底轮询仅等 0.5s。
+            int delayMs = trigger switch
+            {
+                "unlock" => 1500,
+                "desktop-ready" => 500,
+                _ => 3500
+            };
+            await Task.Delay(delayMs, ct).ConfigureAwait(false);
 
             SessionState s = _sessionGuard.Load();
             bool leigodRunning = ProcessSnapshot.IsProcessRunning("leigod.exe");
             bool needsRecovery = s.PendingAutoPause || s.PendingReminder || (s.ActiveSession && !leigodRunning);
             if (!needsRecovery)
             {
+                _deferredReminderWaitingUnlock = false;
                 return;
             }
 
             DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
             TrySyncTokenFromLlogs($"recovery:{trigger}");
 
-            // 若有有效 Token 且属于“断网失败”或“突然断电遗留”，优先自动补停。
+            // 若有有效 Token 且属于“断网失败”或“突然断电遗留”，无论是否锁屏均立即自动补停。
             string? token = GetUsableToken();
             if (token is not null && (s.PendingAutoPause || s.ActiveSession))
             {
@@ -354,25 +369,39 @@ internal sealed class DaemonHost : IDisposable
                 switch (outcome)
                 {
                     case PauseOutcome.PausedNow:
+                        _deferredReminderWaitingUnlock = false;
                         _sessionGuard.MarkConfirmedPaused();
-                        if (_config.NotifyOnPause)
+                        if (_config.NotifyOnPause && !IsDesktopLockedOrAbsent())
                         {
                             _window.ShowNotification("开机/唤醒补停成功", "已为你补停上次关机或断电前未暂停的雷神时长");
                         }
                         return;
 
                     case PauseOutcome.AlreadyPaused:
+                        _deferredReminderWaitingUnlock = false;
                         _sessionGuard.MarkConfirmedPaused();
                         return;
 
                     case PauseOutcome.Failed:
-                        if (_config.FallbackReminder)
+                        if (!_config.FallbackReminder)
                         {
-                            _window.ShowNotification(
-                                "上次关机前雷神可能未暂停",
-                                "补停时网络异常，请立即打开雷神或手机 App 核对时长！",
-                                isWarning: true);
+                            _deferredReminderWaitingUnlock = false;
+                            _sessionGuard.MarkConfirmedPaused();
+                            return;
                         }
+
+                        if (IsDesktopLockedOrAbsent())
+                        {
+                            _deferredReminderWaitingUnlock = true;
+                            _logger.Info($"[recovery:{trigger}] 当前处于锁屏或未就绪状态，暂缓弹出补停失败强提醒，等待解锁桌面");
+                            return;
+                        }
+
+                        _deferredReminderWaitingUnlock = false;
+                        _window.ShowNotification(
+                            BuildRecoveryReminderTitle(s.LastTriggerReason),
+                            "补停时网络异常，请立即打开雷神或手机 App 核对时长！",
+                            isWarning: true);
                         _sessionGuard.MarkConfirmedPaused();
                         return;
 
@@ -385,6 +414,7 @@ internal sealed class DaemonHost : IDisposable
             // 降级强提醒分支：无有效 Token 或 Token 过期时提醒用户人工核对。
             if (!_config.FallbackReminder)
             {
+                _deferredReminderWaitingUnlock = false;
                 _sessionGuard.MarkConfirmedPaused();
                 return;
             }
@@ -392,10 +422,21 @@ internal sealed class DaemonHost : IDisposable
             DateTimeOffset checkSince = ComputeManualPauseCheckSince(s, nowUtc);
             if (HasManualPauseSince(checkSince))
             {
+                _deferredReminderWaitingUnlock = false;
                 _logger.Info($"[recovery:{trigger}] main 日志显示上次会话前已手动暂停，跳过强提醒");
                 _sessionGuard.MarkConfirmedPaused();
                 return;
             }
+
+            // 唤醒瞬间通常仍在锁屏画面，Windows 会吞掉此刻弹出的气泡；保留待提醒状态待用户解锁进入桌面后再弹。
+            if (IsDesktopLockedOrAbsent())
+            {
+                _deferredReminderWaitingUnlock = true;
+                _logger.Info($"[recovery:{trigger}] 当前处于锁屏或未就绪状态，暂缓弹出未暂停强提醒，等待用户解锁桌面后再提醒");
+                return;
+            }
+
+            _deferredReminderWaitingUnlock = false;
 
             long refUnix = s.LastEventAtUnixSeconds > 0 ? s.LastEventAtUnixSeconds : s.SessionStartedAtUnixSeconds;
             DateTimeOffset refUtc = refUnix > 0
@@ -404,12 +445,13 @@ internal sealed class DaemonHost : IDisposable
 
             string localTime = refUtc.ToLocalTime().ToString("HH:mm");
             string elapsed = SessionGuard.FormatElapsedChinese(refUtc, nowUtc);
+            string title = BuildRecoveryReminderTitle(s.LastTriggerReason);
 
             _window.ShowNotification(
-                "⚠ 上次关机前雷神可能未暂停",
+                title,
                 $"上次于 {localTime}（已过去 {elapsed}）未能确认暂停，请立即打开雷神或手机 App 核对时长！",
                 isWarning: true);
-            _logger.Warn($"[recovery:{trigger}] 已弹出开机/唤醒未暂停强提醒（参考时间={localTime}，已过去={elapsed}）");
+            _logger.Warn($"[recovery:{trigger}] 已弹出开机/唤醒未暂停强提醒（原因={s.LastTriggerReason ?? "unknown"}，参考时间={localTime}，已过去={elapsed}）");
 
             // 提醒一次后清空待处理标记，避免后续每次重启重复打扰。
             _sessionGuard.MarkConfirmedPaused();
@@ -496,6 +538,18 @@ internal sealed class DaemonHost : IDisposable
             _logger.Info($"[{reason}] 已从官方日志同步最新 Token 并 DPAPI 加密保存（来源：{hit.Source}）");
         }
     }
+
+    // 综合会话锁屏标志与 Shell 通知状态，判断当前是否处于无法看到气泡的锁屏或屏保画面。
+    private bool IsDesktopLockedOrAbsent() =>
+        _window.IsSessionLocked || NativeMethods.IsWorkstationLockedOrAbsent();
+
+    // 按触发原因生成准确的未暂停强提醒标题。
+    private static string BuildRecoveryReminderTitle(string? reason) => reason switch
+    {
+        "sleep" => "⚠ 上次睡眠前雷神可能未暂停",
+        "shutdown" or "endsession" => "⚠ 上次关机前雷神可能未暂停",
+        _ => "⚠ 上次离开前雷神可能未暂停"
+    };
 
     // 返回当前可用且未被云端判定失效的 Token；无缓存、已失效或处于模拟降级模式时返回 null。
     private string? GetUsableToken()

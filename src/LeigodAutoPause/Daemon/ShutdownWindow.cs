@@ -31,6 +31,8 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     private readonly Func<string, ShutdownReaction> _onSystemPauseOrBlock;
     // 系统从睡眠/休眠恢复后触发的异步补停或强提醒回调。
     private readonly Action _onSystemResume;
+    // 用户从锁屏解锁进入桌面后触发的待展示提醒补弹回调。
+    private readonly Action _onSessionUnlock;
     // 收到确认关机或外部停止信号时触发的退出回调。
     private readonly Action _onStopRequested;
     private readonly FileLogger _logger;
@@ -42,17 +44,21 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     private nint _hwnd;
     // 单次关机/休眠周期内的原子去重标记：0=未触发，1=已触发（系统从睡眠恢复时重置为 0）。
     private int _sessionPauseDone;
+    // 标记当前登录会话是否处于锁屏状态（由 WTS_SESSION_LOCK / WTS_SESSION_UNLOCK 维护）。
+    private volatile bool _isSessionLocked;
 
     public ShutdownWindow(
         Func<string, ShutdownReaction> onSystemPauseOrBlock,
         Action onSystemResume,
         Action onStopRequested,
-        FileLogger logger)
+        FileLogger logger,
+        Action? onSessionUnlock = null)
     {
         _onSystemPauseOrBlock = onSystemPauseOrBlock;
         _onSystemResume = onSystemResume;
         _onStopRequested = onStopRequested;
         _logger = logger;
+        _onSessionUnlock = onSessionUnlock ?? (() => { });
         _thread = new Thread(MessageLoop)
         {
             Name = "leigod-win32-msg",
@@ -61,6 +67,7 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     }
 
     public nint Handle => _hwnd;
+    public bool IsSessionLocked => _isSessionLocked;
 
     /// <summary>
     /// 启动独立消息泵线程并最多等待 5 秒确认隐藏窗口完成创建。
@@ -161,8 +168,14 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                 }
             }
 
+            // 注册当前会话锁屏/解锁通知，避免在锁屏画面弹出会被系统丢弃的气泡提醒。
+            if (!NativeMethods.WTSRegisterSessionNotification(_hwnd, NativeMethods.NOTIFY_FOR_THIS_SESSION))
+            {
+                _logger.Warn($"注册会话锁屏通知失败：{Marshal.GetLastWin32Error()}");
+            }
+
             // 通知启动线程窗口已就绪，然后进入阻塞式消息泵直到收到 WM_QUIT。
-            _logger.Info("已创建隐藏 Win32 消息窗口（监听关机 / 注销 / 休眠）");
+            _logger.Info("已创建隐藏 Win32 消息窗口（监听关机 / 注销 / 休眠 / 锁屏解锁）");
             _ready.Set();
 
             NativeMethods.MSG msg;
@@ -276,6 +289,29 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                     }
                     return 1;
 
+                case NativeMethods.WM_WTSSESSION_CHANGE:
+                    if ((nint)wParam == NativeMethods.WTS_SESSION_LOCK)
+                    {
+                        self._isSessionLocked = true;
+                    }
+                    else if ((nint)wParam == NativeMethods.WTS_SESSION_UNLOCK)
+                    {
+                        self._isSessionLocked = false;
+                        self._logger.Info("检测到桌面已解锁，触发待展示提醒检查");
+                        _ = Task.Run(() =>
+                        {
+                            try
+                            {
+                                self._onSessionUnlock();
+                            }
+                            catch (Exception ex)
+                            {
+                                self._logger.Warn($"桌面解锁补弹回调异常：{ex.Message}");
+                            }
+                        });
+                    }
+                    return 0;
+
                 case NativeMethods.WM_APP_STOP_DAEMON:
                     self._logger.Info("收到停止守护信号，准备退出");
                     self._onStopRequested();
@@ -283,6 +319,7 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                     return 0;
 
                 case NativeMethods.WM_DESTROY:
+                    NativeMethods.WTSUnRegisterSessionNotification(hwnd);
                     NativeMethods.PostQuitMessage(0);
                     return 0;
             }

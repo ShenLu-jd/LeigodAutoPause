@@ -39,6 +39,17 @@ internal static unsafe class NativeMethods
     // 电源广播参数：用户触发的从睡眠/休眠恢复。
     public const nint PBT_APMRESUMESUSPEND = 0x0007;
 
+    // 会话锁屏/解锁状态变化消息（需先通过 WTSRegisterSessionNotification 注册）。
+    public const uint WM_WTSSESSION_CHANGE = 0x02B1;
+    // 仅监听当前登录会话的锁屏/解锁事件。
+    public const uint NOTIFY_FOR_THIS_SESSION = 0;
+    // WTS 会话事件：进入锁屏状态。
+    public const nint WTS_SESSION_LOCK = 0x7;
+    // WTS 会话事件：用户已解锁并回到桌面交互状态。
+    public const nint WTS_SESSION_UNLOCK = 0x8;
+    // SHQueryUserNotificationState 返回值：锁屏、屏保运行或快速切换用户中（此时系统会吞掉托盘气泡）。
+    public const int QUNS_NOT_PRESENT = 1;
+
     // ---- 系统托盘临时气泡通知 ----
     public const uint NIM_ADD = 0x00000000;
     public const uint NIM_MODIFY = 0x00000001;
@@ -234,6 +245,34 @@ internal static unsafe class NativeMethods
     [DllImport("shell32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool Shell_NotifyIconW(uint dwMessage, NOTIFYICONDATAW* lpData);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    public static extern int SHQueryUserNotificationState(out int pquns);
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool WTSRegisterSessionNotification(nint hWnd, uint dwFlags);
+
+    [DllImport("wtsapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool WTSUnRegisterSessionNotification(nint hWnd);
+
+    /// <summary>
+    /// 检测当前桌面是否处于锁屏、屏保或未就绪状态（<see cref="QUNS_NOT_PRESENT"/>）。
+    /// 接口调用失败时保守返回 false，避免无限暂缓提醒。
+    /// </summary>
+    public static bool IsWorkstationLockedOrAbsent()
+    {
+        try
+        {
+            int hr = SHQueryUserNotificationState(out int state);
+            return hr == 0 && state == QUNS_NOT_PRESENT;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     [DllImport("crypt32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
