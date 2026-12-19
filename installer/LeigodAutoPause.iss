@@ -5,7 +5,9 @@
 ;   iscc installer\LeigodAutoPause.iss
 
 #define MyAppName "LeigodAutoPause"
-#define MyAppVersion "1.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.1.0"
+#endif
 #define MyAppExeName "leigod-pause.exe"
 
 [Setup]
@@ -31,6 +33,11 @@ Source: "..\publish\win-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorever
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LeigodAutoPause"; ValueData: """{app}\{#MyAppExeName}"" --daemon"; Flags: uninsdeletevalue
+
+[Icons]
+; 提供开始菜单入口，方便用户手动结束进程后一键重新启动后台守护。
+Name: "{group}\启动 {#MyAppName}（后台守护）"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"
+Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 [Run]
 ; 保存雷神路径配置
