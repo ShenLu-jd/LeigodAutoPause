@@ -8,9 +8,10 @@ internal static class ToastNotifier
     private const uint BalloonIconId = 0x1001;
 
     /// <summary>
-    /// 使用临时隐藏托盘图标弹出一条 Windows 系统气泡通知，约 5 秒后自动移除图标，保证日常托盘完全干净。
+    /// 使用临时隐藏托盘图标弹出一条 Windows 系统气泡通知，并在展示结束后自动移除图标，保证日常托盘完全干净。
+    /// 普通通知静音且约 5.5 秒后清除；<paramref name="isWarning"/> 为 true 时使用警告图标与提示音并延长展示至约 12 秒。
     /// </summary>
-    public static unsafe void ShowTransientBalloon(nint ownerHwnd, string title, string message)
+    public static unsafe void ShowTransientBalloon(nint ownerHwnd, string title, string message, bool isWarning = false)
     {
         if (ownerHwnd == 0)
         {
@@ -24,8 +25,10 @@ internal static class ToastNotifier
             uID = BalloonIconId,
             uFlags = NativeMethods.NIF_ICON | NativeMethods.NIF_TIP | NativeMethods.NIF_INFO,
             hIcon = NativeMethods.LoadIconW(0, NativeMethods.IDI_APPLICATION),
-            dwInfoFlags = NativeMethods.NIIF_INFO | NativeMethods.NIIF_NOSOUND,
-            uTimeoutOrVersion = 4000
+            dwInfoFlags = isWarning
+                ? NativeMethods.NIIF_WARNING
+                : NativeMethods.NIIF_INFO | NativeMethods.NIIF_NOSOUND,
+            uTimeoutOrVersion = isWarning ? 10000u : 4000u
         };
 
         CopyTruncated("雷神自动暂停", nid.szTip, 128);
@@ -39,16 +42,16 @@ internal static class ToastNotifier
             return;
         }
 
-        ScheduleDelete(ownerHwnd);
+        ScheduleDelete(ownerHwnd, isWarning ? 12000 : 5500);
     }
 
     // 拆出非 unsafe 方法承载 async lambda，绕开 C# 禁止在 unsafe 上下文中 await 的限制。
-    private static void ScheduleDelete(nint ownerHwnd)
+    private static void ScheduleDelete(nint ownerHwnd, int delayMs)
     {
-        // 延迟 5.5 秒等待系统气泡渲染完成后再移除临时图标，避免图标常驻通知栏。
+        // 等待系统气泡渲染完成后再移除临时图标，避免图标常驻通知栏。
         _ = Task.Run(async () =>
         {
-            await Task.Delay(5500).ConfigureAwait(false);
+            await Task.Delay(delayMs).ConfigureAwait(false);
             DeleteBalloonIcon(ownerHwnd);
         });
     }

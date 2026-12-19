@@ -1,9 +1,9 @@
 using Microsoft.Win32;
 
-namespace LeigodAutoPause.Asar;
+namespace LeigodAutoPause.Leigod;
 
 /// <summary>
-/// 负责定位本机雷神加速器安装目录及派生关键路径（resources、app.asar、备份与版本号文件）。
+/// 负责定位本机雷神加速器安装目录，并推导官方日志目录（resources\llogs 及 AppData 回退目录）与版本号路径。
 /// </summary>
 internal static class LeigodLocator
 {
@@ -12,7 +12,7 @@ internal static class LeigodLocator
     // 32 位程序在 64 位系统上的注册表重定向卸载项路径。
     private const string UninstallWowPath = @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
 
-    // 注册表未命中时按常见安装习惯依次探测的候选目录。
+    // 注册表未命中时按常见安装习惯依次探测的候选根目录。
     private static readonly string[] FallbackDirs =
     [
         @"C:\Program Files (x86)\LeiGod_Acc",
@@ -24,7 +24,7 @@ internal static class LeigodLocator
 
     /// <summary>
     /// 按“显式配置 → 注册表卸载项 → 常见默认目录”的优先级定位雷神加速器根目录。
-    /// 找不到包含 <c>resources\app.asar</c> 的有效目录时返回 null。
+    /// 未命中有效目录时返回 null。
     /// </summary>
     public static string? Locate(string? configuredDir = null)
     {
@@ -51,7 +51,7 @@ internal static class LeigodLocator
     }
 
     /// <summary>
-    /// 判定给定路径是否为包含 <c>resources\app.asar</c> 的有效雷神安装目录。
+    /// 判定给定路径是否为有效的雷神安装目录（存在 <c>leigod.exe</c> 或 <c>resources\app.asar</c> 之一即可）。
     /// </summary>
     public static bool IsValidLeigodDir(string? dir)
     {
@@ -60,7 +60,8 @@ internal static class LeigodLocator
             return false;
         }
 
-        return File.Exists(GetAppAsarPath(dir));
+        return File.Exists(Path.Combine(dir, "leigod.exe")) ||
+               File.Exists(Path.Combine(dir, "resources", "app.asar"));
     }
 
     /// <summary>
@@ -70,19 +71,51 @@ internal static class LeigodLocator
         Path.Combine(leigodDir, "resources");
 
     /// <summary>
-    /// 返回雷神主进程打包文件 <c>resources\app.asar</c> 完整路径。
+    /// 返回雷神官方默认日志目录 <c>resources\llogs</c> 路径。
     /// </summary>
-    public static string GetAppAsarPath(string leigodDir) =>
-        Path.Combine(leigodDir, "resources", "app.asar");
+    public static string GetLlogsDir(string leigodDir) =>
+        Path.Combine(leigodDir, "resources", "llogs");
 
     /// <summary>
-    /// 返回本工具保存的官方原版备份文件完整路径。
+    /// 按优先级返回本机所有实际存在的雷神日志候选目录（已去重，大小写不敏感）。
+    /// 覆盖可写安装目录（如 D:\App\LeiGod_Acc\resources\llogs）以及只读目录（如 Program Files）下可能回退的 AppData 日志目录。
     /// </summary>
-    public static string GetBackupAsarPath(string leigodDir) =>
-        Path.Combine(leigodDir, "resources", "app.asar.leigod-autopause.bak");
+    public static IReadOnlyList<string> GetCandidateLlogsDirs(string? leigodDir)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var results = new List<string>(3);
+
+        void TryAdd(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            string full = Path.GetFullPath(path);
+            if (seen.Add(full) && Directory.Exists(full))
+            {
+                results.Add(full);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(leigodDir))
+        {
+            TryAdd(GetLlogsDir(leigodDir));
+        }
+
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData))
+        {
+            TryAdd(Path.Combine(appData, "leigod", "llogs"));
+            TryAdd(Path.Combine(appData, "leigod", "logs"));
+        }
+
+        return results;
+    }
 
     /// <summary>
-    /// 读取雷神根目录 <c>version_f.txt</c> 中的客户端版本号，缺失或读取失败时返回 null。
+    /// 读取雷神根目录 <c>version_f.txt</c> 中的客户端版本号；文件缺失或读取失败时返回 null。
     /// </summary>
     public static string? GetVersion(string leigodDir)
     {

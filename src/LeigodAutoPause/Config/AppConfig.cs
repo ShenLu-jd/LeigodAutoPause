@@ -11,11 +11,13 @@ internal sealed class AppConfig
     public string? LeigodDir { get; set; }
     // 仅在真实执行暂停成功时弹一条轻通知；原本已暂停（400803）始终保持静默。
     public bool NotifyOnPause { get; set; } = true;
-    // 是否在雷神更新覆盖 app.asar 后自动备份并静默重打轻补丁。
-    public bool AutoHealPatch { get; set; } = true;
-    // 是否在检测到 leigod.exe 退出时执行兜底自动暂停。
+    // 当无有效 Token（例如未来官方脱敏日志且旧凭据过期）且未检测到手动暂停时，启用忘关强提醒兜底。
+    public bool FallbackReminder { get; set; } = true;
+    // 处于无 Token 降级态且关机时检测到雷神疑似未暂停，是否短暂挂起 Windows 关机提示（约 3.5 秒，绝不死锁关机）。
+    public bool WarnOnShutdownWithoutToken { get; set; } = true;
+    // 是否在检测到 leigod.exe 退出时执行自动暂停或降级提醒。
     public bool PauseOnLeigodExit { get; set; } = true;
-    // 是否在系统关机、注销或进入睡眠/休眠前同步抢停计时。
+    // 是否在系统关机、注销或进入睡眠/休眠前同步抢停计时（无 Token 时切换为提示与落盘开机强提醒）。
     public bool PauseOnShutdownOrSleep { get; set; } = true;
     // 退出后二次确认延时（单位：ms；运行时限幅 500–10000ms），过滤雷神更新/内部重启导致的瞬时进程消失。
     public int ExitConfirmDelayMs { get; set; } = 2000;

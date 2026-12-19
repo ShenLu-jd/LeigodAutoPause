@@ -80,8 +80,9 @@ internal sealed partial class FileLogger
         return PhoneRegex().Replace(s, m => $"{m.Value[..3]}****{m.Value[^2..]}");
     }
 
-    // 匹配 20 位以上十六进制或 28 位以上 Token 串并首尾保留，示例："abcdef1234567890abcdef1234567890" -> "abcd****890"。
-    [GeneratedRegex(@"\b[a-fA-F0-9]{20,}\b|\b[A-Za-z0-9_-]{28,}\b")]
+    // 匹配查询参数 account_token=、JSON "token" 字段、20 位以上十六进制或 24 位以上 Token 串（覆盖 27 位雷神 Token）并首尾保留。
+    // 示例："account_token=Abcdef1234567890XYZ12345678" -> "account_token=Abcd****678"。
+    [GeneratedRegex(@"(?<=account_token=)[^&\s""',}]+|(?<=""token""\s*:\s*"")[^""]+|\b[a-fA-F0-9]{20,}\b|\b[A-Za-z0-9_-]{24,}\b")]
     private static partial Regex TokenRegex();
 
     // 匹配 11 位大陆手机号并遮蔽中段，示例："13812345678" -> "138****78"。

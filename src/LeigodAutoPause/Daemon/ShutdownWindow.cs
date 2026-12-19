@@ -7,15 +7,30 @@ using LeigodAutoPause.Win32;
 namespace LeigodAutoPause.Daemon;
 
 /// <summary>
+/// 关机问询回调返回的响应策略：控制是否需要短暂挂起 Windows 关机界面以提示用户确认暂停。
+/// </summary>
+/// <param name="ShowBriefBlock">为 true 时在关机画面短暂展示 <paramref name="BlockReason"/>，超时后自动放行。</param>
+/// <param name="BlockReason">展示在 Windows 关机阻塞界面的简短中文提示文案。</param>
+/// <param name="HoldMs">提示展示时长（单位：ms；运行时限幅 1000–5000ms，绝不死锁关机）。</param>
+internal readonly record struct ShutdownReaction(bool ShowBriefBlock, string? BlockReason, int HoldMs)
+{
+    public static ShutdownReaction AllowImmediate { get; } = new(false, null, 0);
+
+    public static ShutdownReaction BriefBlock(string reason, int holdMs = 3500) => new(true, reason, holdMs);
+}
+
+/// <summary>
 /// 不可见顶层 Win32 窗口（非 HWND_MESSAGE），确保稳定接收关机（WM_QUERYENDSESSION）
-/// 与休眠/睡眠广播（WM_POWERBROADCAST / PBT_APMSUSPEND），同时承接轻量系统通知与卸载停机信号。
+/// 与休眠/睡眠广播（WM_POWERBROADCAST / PBT_APMSUSPEND 与恢复事件），同时承接轻量系统通知与卸载停机信号。
 /// </summary>
 internal sealed unsafe class ShutdownWindow : IDisposable
 {
     // 供非托管静态回调 WndProc 找回托管实例的进程级引用（每个守护进程仅有一个窗口实例）。
     private static ShutdownWindow? _current;
-    // 收到关机/休眠触发时执行的同步抢停回调，参数为触发原因标识（shutdown/endsession/sleep）。
-    private readonly Action<string> _onPauseTrigger;
+    // 收到关机/休眠触发时执行的同步抢停或降级检测回调，参数为触发原因标识（shutdown/endsession/sleep）。
+    private readonly Func<string, ShutdownReaction> _onSystemPauseOrBlock;
+    // 系统从睡眠/休眠恢复后触发的异步补停或强提醒回调。
+    private readonly Action _onSystemResume;
     // 收到确认关机或外部停止信号时触发的退出回调。
     private readonly Action _onStopRequested;
     private readonly FileLogger _logger;
@@ -28,9 +43,14 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     // 单次关机/休眠周期内的原子去重标记：0=未触发，1=已触发（系统从睡眠恢复时重置为 0）。
     private int _sessionPauseDone;
 
-    public ShutdownWindow(Action<string> onPauseTrigger, Action onStopRequested, FileLogger logger)
+    public ShutdownWindow(
+        Func<string, ShutdownReaction> onSystemPauseOrBlock,
+        Action onSystemResume,
+        Action onStopRequested,
+        FileLogger logger)
     {
-        _onPauseTrigger = onPauseTrigger;
+        _onSystemPauseOrBlock = onSystemPauseOrBlock;
+        _onSystemResume = onSystemResume;
         _onStopRequested = onStopRequested;
         _logger = logger;
         _thread = new Thread(MessageLoop)
@@ -65,9 +85,9 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     }
 
     /// <summary>
-    /// 依托当前隐藏窗口句柄弹出一条短暂的系统气泡通知。
+    /// 依托当前隐藏窗口句柄弹出一条短暂的系统气泡通知（支持普通静音通知与警告强提醒）。
     /// </summary>
-    public void ShowNotification(string title, string message)
+    public void ShowNotification(string title, string message, bool isWarning = false)
     {
         nint hwnd = _hwnd;
         if (hwnd == 0)
@@ -76,7 +96,7 @@ internal sealed unsafe class ShutdownWindow : IDisposable
         }
 
         // Shell_NotifyIconW 支持跨线程以 hwnd 投递临时气泡，无需阻塞消息循环。
-        ToastNotifier.ShowTransientBalloon(hwnd, title, message);
+        ToastNotifier.ShowTransientBalloon(hwnd, title, message, isWarning);
     }
 
     /// <summary>
@@ -160,11 +180,11 @@ internal sealed unsafe class ShutdownWindow : IDisposable
     }
 
     /// <summary>
-    /// 在单次关机或休眠周期内仅触发一次同步暂停，并在关机问询阶段向系统申请短暂阻塞说明。
+    /// 在单次关机或休眠周期内仅触发一次同步暂停/检查；关机问询阶段按返回策略申请或更新短暂阻塞提示。
     /// </summary>
     private void TriggerOnce(string reason, nint hwnd, bool createShutdownBlock)
     {
-        // 原子去重：防止关机流程中 WM_QUERYENDSESSION 与 WM_ENDSESSION 连续触发两次暂停。
+        // 原子去重：防止关机流程中 WM_QUERYENDSESSION 与 WM_ENDSESSION 连续触发两次处理。
         if (Interlocked.Exchange(ref _sessionPauseDone, 1) != 0)
         {
             return;
@@ -180,7 +200,19 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                 }
             }
 
-            _onPauseTrigger(reason);
+            ShutdownReaction reaction = _onSystemPauseOrBlock(reason);
+
+            // 无 Token 降级态下检测到雷神疑似未暂停时，短暂展示警告文案后自动放行关机（绝不死锁）。
+            if (createShutdownBlock && reaction.ShowBriefBlock && !string.IsNullOrWhiteSpace(reaction.BlockReason))
+            {
+                fixed (char* warnText = reaction.BlockReason)
+                {
+                    NativeMethods.ShutdownBlockReasonCreate(hwnd, warnText);
+                }
+
+                int holdMs = Math.Clamp(reaction.HoldMs, 1000, 5000);
+                Thread.Sleep(holdMs);
+            }
         }
         finally
         {
@@ -225,9 +257,20 @@ internal sealed unsafe class ShutdownWindow : IDisposable
                     else if ((nint)wParam == NativeMethods.PBT_APMRESUMEAUTOMATIC ||
                              (nint)wParam == NativeMethods.PBT_APMRESUMESUSPEND)
                     {
-                        // 系统从睡眠/休眠恢复后重置去重标记，保证下次休眠或关机仍能触发。
+                        // 系统从睡眠/休眠恢复后重置去重标记，并在后台线程异步执行补停或强提醒。
                         Interlocked.Exchange(ref self._sessionPauseDone, 0);
                         self._logger.Info("系统已从睡眠/休眠恢复，已重置暂停触发标记");
+                        _ = Task.Run(() =>
+                        {
+                            try
+                            {
+                                self._onSystemResume();
+                            }
+                            catch (Exception ex)
+                            {
+                                self._logger.Warn($"系统唤醒恢复回调异常：{ex.Message}");
+                            }
+                        });
                     }
                     return 1;
 

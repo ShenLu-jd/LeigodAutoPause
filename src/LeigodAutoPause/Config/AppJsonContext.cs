@@ -13,7 +13,7 @@ namespace LeigodAutoPause.Config;
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(AppConfig))]
 [JsonSerializable(typeof(CachedTokenRecord))]
-[JsonSerializable(typeof(PipeMessage))]
+[JsonSerializable(typeof(SessionState))]
 [JsonSerializable(typeof(LeigodTokenRequest))]
 [JsonSerializable(typeof(LeigodPauseResponse))]
 [JsonSerializable(typeof(LeigodUserInfoResponse))]

@@ -48,6 +48,8 @@ internal static unsafe class NativeMethods
     public const uint NIF_TIP = 0x00000004;
     public const uint NIF_INFO = 0x00000010;
     public const uint NIIF_INFO = 0x00000001;
+    // 警告级气泡图标标志，用于未暂停强提醒兜底。
+    public const uint NIIF_WARNING = 0x00000002;
     public const uint NIIF_NOSOUND = 0x00000010;
 
     public const int IDI_APPLICATION = 32512;

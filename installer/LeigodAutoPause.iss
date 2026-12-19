@@ -1,24 +1,24 @@
-; LeigodAutoPause Inno Setup 6 安装脚本
+; LeigodAutoPause Inno Setup 6 安装脚本（零入侵版，无需管理员权限，不修改雷神任何文件）
 ; 打包前请先执行：
 ;   dotnet publish src\LeigodAutoPause\LeigodAutoPause.csproj -c Release -r win-x64 -o publish\win-x64
 ; 然后执行：
 ;   iscc installer\LeigodAutoPause.iss
 
 #define MyAppName "LeigodAutoPause"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "leigod-pause.exe"
 
 [Setup]
 AppId={{9F8B3E21-6C47-4A9E-B8A1-2D7F6E5C1001}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 OutputDir=..\dist
 OutputBaseFilename=LeigodAutoPause-Setup-{#MyAppVersion}
 Compression=lzma2/ultra64
 SolidCompression=yes
-PrivilegesRequired=admin
+PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -33,12 +33,10 @@ Source: "..\publish\win-x64\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignorever
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LeigodAutoPause"; ValueData: """{app}\{#MyAppExeName}"" --daemon"; Flags: uninsdeletevalue
 
 [Run]
-; 一次性为雷神 resources 目录授当前用户修改权限，日后雷神更新覆盖 app.asar 时可静默自动重打补丁（无需再弹 UAC）。
-Filename: "icacls.exe"; Parameters: """{code:GetLeigodResourcesDir}"" /grant ""{username}:(OI)(CI)M"" /T /Q"; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
 ; 保存雷神路径配置
 Filename: "{app}\{#MyAppExeName}"; Parameters: "config --leigod-dir ""{code:GetLeigodDir}"""; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
-; 尝试打轻补丁（若雷神正在运行，会自动推迟到退出雷神后静默完成）
-Filename: "{app}\{#MyAppExeName}"; Parameters: "patch --dir ""{code:GetLeigodDir}"""; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
+; 尝试从官方 llogs 只读同步一次最新 Token（DPAPI 加密保存，不阻塞安装）
+Filename: "{app}\{#MyAppExeName}"; Parameters: "sync"; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
 ; 立即启动后台隐形守护进程
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"; Flags: nowait runhidden skipifsilent
 
@@ -67,7 +65,7 @@ begin
         begin
           if RegQueryStringValue(RootKey, SubPath + '\' + Names[I], 'InstallLocation', InstallLoc) then
           begin
-            if FileExists(AddBackslash(InstallLoc) + 'resources\app.asar') then
+            if FileExists(AddBackslash(InstallLoc) + 'leigod.exe') or FileExists(AddBackslash(InstallLoc) + 'resources\app.asar') then
             begin
               Result := RemoveBackslashUnlessRoot(InstallLoc);
               Exit;
@@ -86,16 +84,16 @@ begin
     DetectedLeigodDir := TryDetectFromUninstall(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall');
   if DetectedLeigodDir = '' then
     DetectedLeigodDir := TryDetectFromUninstall(HKCU, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall');
-  if (DetectedLeigodDir = '') and FileExists('C:\Program Files (x86)\LeiGod_Acc\resources\app.asar') then
+  if (DetectedLeigodDir = '') and FileExists('C:\Program Files (x86)\LeiGod_Acc\leigod.exe') then
     DetectedLeigodDir := 'C:\Program Files (x86)\LeiGod_Acc';
-  if (DetectedLeigodDir = '') and FileExists('D:\App\LeiGod_Acc\resources\app.asar') then
+  if (DetectedLeigodDir = '') and FileExists('D:\App\LeiGod_Acc\leigod.exe') then
     DetectedLeigodDir := 'D:\App\LeiGod_Acc';
 
   LeigodDirPage := CreateInputDirPage(
     wpSelectDir,
     '确认雷神加速器安装目录',
-    '请选择包含 resources\app.asar 的雷神加速器根目录',
-    '安装程序将一次性授予该目录的 resources 子目录修改权限，以便雷神更新后后台静默自动维护补丁。卸载时会自动还原官方原版 app.asar。',
+    '请选择雷神加速器根目录（工具不会修改雷神任何文件）',
+    '本工具采用零入侵方案，仅只读读取官方日志用于自动暂停与降级提醒，不需要管理员权限，卸载时会自动清理全部本地数据。',
     False,
     '');
   LeigodDirPage.Add('雷神加速器安装目录：');
@@ -107,12 +105,7 @@ begin
   Result := LeigodDirPage.Values[0];
 end;
 
-function GetLeigodResourcesDir(Param: string): string;
-begin
-  Result := AddBackslash(LeigodDirPage.Values[0]) + 'resources';
-end;
-
 function HasValidLeigodDir: Boolean;
 begin
-  Result := (LeigodDirPage.Values[0] <> '') and FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'resources\app.asar');
+  Result := (LeigodDirPage.Values[0] <> '') and (FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'leigod.exe') or FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'resources\app.asar'));
 end;

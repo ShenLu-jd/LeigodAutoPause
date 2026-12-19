@@ -1,7 +1,7 @@
 using LeigodAutoPause.Api;
-using LeigodAutoPause.Asar;
 using LeigodAutoPause.Config;
 using LeigodAutoPause.Daemon;
+using LeigodAutoPause.Leigod;
 using LeigodAutoPause.Logging;
 using LeigodAutoPause.Win32;
 using Microsoft.Win32;
@@ -44,14 +44,13 @@ internal static class Program
 
         return cmd switch
         {
-            "status" => RunStatusAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
-            "pause" => RunPauseAsync(tokenStore, logger).GetAwaiter().GetResult(),
-            "patch" => RunPatch(rest, config, logger),
-            "restore" => RunRestore(rest, config, logger),
+            "status" => RunStatusAsync(config, tokenStore).GetAwaiter().GetResult(),
+            "sync" => RunSync(config, tokenStore, logger),
+            "pause" => RunPauseAsync(config, tokenStore, logger).GetAwaiter().GetResult(),
             "config" => RunConfig(rest, config),
             "doctor" => RunDoctor(config, tokenStore, logger),
             "stop" => RunStop(),
-            "uninstall-cleanup" => RunUninstallCleanup(config, logger),
+            "uninstall-cleanup" => RunUninstallCleanup(),
             _ => UnknownCommand(cmd)
         };
     }
@@ -63,45 +62,56 @@ internal static class Program
     // 打印命令行用法与子命令说明。
     private static void PrintHelp()
     {
-        Console.WriteLine("LeigodAutoPause v1.0.0 — 雷神加速器退出与关机自动暂停工具");
+        Console.WriteLine("LeigodAutoPause v1.1.0 — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
         Console.WriteLine();
         Console.WriteLine("用法:");
         Console.WriteLine("  leigod-pause --daemon              启动后台隐形守护进程");
-        Console.WriteLine("  leigod-pause status                查看守护、雷神补丁与 Token 状态");
+        Console.WriteLine("  leigod-pause status                查看守护、雷神、日志源、会话与 Token 状态");
+        Console.WriteLine("  leigod-pause sync                  立即从雷神官方 llogs 只读提取并加密保存 Token");
         Console.WriteLine("  leigod-pause pause                 立即调用云端接口执行暂停");
-        Console.WriteLine("  leigod-pause patch [--dir 路径] [--force]   检查并注入 app.asar 轻补丁");
-        Console.WriteLine("  leigod-pause restore [--dir 路径]  将 app.asar 还原为官方原版");
-        Console.WriteLine("  leigod-pause config [--notify on|off] [--auto-heal on|off] [--leigod-dir 路径] [--show]");
-        Console.WriteLine("  leigod-pause doctor                自检安装目录、权限、补丁与日志");
+        Console.WriteLine("  leigod-pause config [选项]         查看或修改配置项");
+        Console.WriteLine("    --notify on|off                  真实暂停成功时是否弹静音通知");
+        Console.WriteLine("    --fallback-reminder on|off       无 Token 降级态是否启用忘关强提醒");
+        Console.WriteLine("    --shutdown-warn on|off           无 Token 关机时是否短暂提示（3.5 秒）");
+        Console.WriteLine("    --pause-on-exit on|off           雷神退出时是否自动暂停/提醒");
+        Console.WriteLine("    --pause-on-sleep on|off          关机/休眠时是否抢停/落盘提醒");
+        Console.WriteLine("    --leigod-dir <路径>              手动指定雷神安装根目录");
+        Console.WriteLine("    --show                           仅显示当前配置");
+        Console.WriteLine("  leigod-pause doctor                只读自检安装目录、官方日志健康度与运行环境");
         Console.WriteLine("  leigod-pause stop                  停止正在运行的后台守护");
-        Console.WriteLine("  leigod-pause uninstall-cleanup     卸载时停守护、还原原版并清理数据");
+        Console.WriteLine("  leigod-pause uninstall-cleanup     卸载时停守护、移除自启并清理本地数据");
     }
 
     /// <summary>
-    /// 汇总本机守护进程、雷神客户端、补丁与 DPAPI Token 状态；若已有缓存 Token 则顺带做一次只读云端状态查询。
+    /// 汇总本机守护进程、雷神客户端、官方日志源、会话守卫与 DPAPI Token 状态；
+    /// 存在缓存 Token 时补充一次只读云端状态查询（不打印明文 Token）。
     /// </summary>
-    private static async Task<int> RunStatusAsync(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
+    private static async Task<int> RunStatusAsync(AppConfig config, DpapiTokenStore tokenStore)
     {
-        // 第一阶段：收集本机运行态、目录版本、补丁与加密凭据信息。
+        // 第一阶段：收集本机运行态、目录版本、候选日志健康度、会话状态与加密凭据信息。
         string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
         string? version = leigodDir is null ? null : LeigodLocator.GetVersion(leigodDir);
         bool daemonRunning = IsDaemonRunning();
         bool leigodRunning = ProcessSnapshot.IsProcessRunning("leigod.exe");
 
-        var healer = new AsarAutoHealer(logger);
-        PatchCheckStatus patchStatus = healer.CheckStatus(leigodDir, out string? patchErr);
+        IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(leigodDir);
+        LlogsHealthSummary health = LlogsScanner.InspectHealth(llogsDirs);
         CachedTokenRecord? tokenRecord = tokenStore.Load();
+        SessionState session = new SessionGuard().Load();
 
         Console.WriteLine("=== LeigodAutoPause 状态 ===");
+        Console.WriteLine($"运行模式   : 零入侵双日志自动暂停 + 降级智能提醒（不修改任何雷神文件）");
         Console.WriteLine($"守护进程   : {(daemonRunning ? "运行中" : "未运行")}");
         Console.WriteLine($"雷神进程   : {(leigodRunning ? "运行中" : "未运行")}");
         Console.WriteLine($"雷神目录   : {leigodDir ?? "未找到"}{(version is null ? "" : $" (v{version})")}");
-        Console.WriteLine($"补丁状态   : {FormatPatchStatus(patchStatus, patchErr)}");
+        Console.WriteLine($"日志目录   : {(health.ExistingDirs.Count > 0 ? string.Join(" ; ", health.ExistingDirs) : "未找到")}");
+        Console.WriteLine($"日志探测   : {(health.HasDetectableToken ? $"可提取 Token（来源={health.LatestTokenSource}）" : "未检测到明文 Token（将自动启用降级提醒）")}");
+        Console.WriteLine($"会话守卫   : {FormatSessionState(session)}");
         Console.WriteLine($"暂停通知   : {(config.NotifyOnPause ? "开启" : "关闭")}");
-        Console.WriteLine($"自动重打   : {(config.AutoHealPatch ? "开启" : "关闭")}");
-        Console.WriteLine($"Token 缓存 : {(tokenRecord is null ? "暂无（启动打补丁后的雷神即自动同步）" : $"已加密保存（来源={tokenRecord.Source}, 更新={DateTimeOffset.FromUnixTimeSeconds(tokenRecord.UpdatedAtUnixSeconds).ToLocalTime():yyyy-MM-dd HH:mm:ss}）")}");
+        Console.WriteLine($"降级提醒   : {(config.FallbackReminder ? "开启" : "关闭")}（关机短暂提示={(config.WarnOnShutdownWithoutToken ? "开启" : "关闭")}）");
+        Console.WriteLine($"Token 缓存 : {(tokenRecord is null ? "暂无（可运行 leigod-pause sync 或启动雷神自动同步）" : $"已加密保存（来源={tokenRecord.Source}, 更新={DateTimeOffset.FromUnixTimeSeconds(tokenRecord.UpdatedAtUnixSeconds).ToLocalTime():yyyy-MM-dd HH:mm:ss}）")}");
 
-        // 第二阶段：存在本地 Token 时补充查询云端状态，仅用于展示，提示假暂停风险。
+        // 第二阶段：存在本地 Token 时补充查询云端状态，仅用于展示，并提示假暂停风险。
         if (tokenRecord is not null)
         {
             using var api = new LeigodApiClient();
@@ -121,15 +131,56 @@ internal static class Program
     }
 
     /// <summary>
-    /// 使用本地 DPAPI 缓存 Token 立即调用一次云端暂停接口（幂等，400803 视为成功）。
+    /// 立即只读扫描雷神官方 <c>llogs</c> 候选目录，提取最新 Token 并通过 Windows DPAPI 加密写入本地（不输出明文）。
     /// </summary>
-    private static async Task<int> RunPauseAsync(DpapiTokenStore tokenStore, FileLogger logger)
+    private static int RunSync(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
+    {
+        string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
+        IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(leigodDir);
+        if (llogsDirs.Count == 0)
+        {
+            Console.WriteLine("错误：未找到雷神官方 llogs 日志目录，请先运行一次雷神客户端或使用 config --leigod-dir 指定。");
+            return 1;
+        }
+
+        LogTokenHit? hit = LlogsScanner.ExtractLatestToken(llogsDirs);
+        if (hit is null)
+        {
+            Console.WriteLine("未在官方日志中检测到可用 Token（可能尚未登录，或新版日志已脱敏）。工具将自动以智能提醒模式兜底。");
+            return 1;
+        }
+
+        tokenStore.Save(hit.Token, hit.Source);
+        logger.Info($"[CLI sync] 已从官方日志同步最新 Token（来源：{hit.Source}）");
+        Console.WriteLine($"已安全同步最新 Token 并 DPAPI 加密保存（来源={hit.Source}, 日志时间={hit.TimestampUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}）。");
+        return 0;
+    }
+
+    /// <summary>
+    /// 使用本地 DPAPI 缓存 Token 立即调用一次云端暂停接口（幂等，400803 视为成功）。
+    /// 若缓存为空，会先自动尝试从官方日志同步一次。
+    /// </summary>
+    private static async Task<int> RunPauseAsync(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
     {
         CachedTokenRecord? tokenRecord = tokenStore.Load();
         if (tokenRecord is null || string.IsNullOrWhiteSpace(tokenRecord.Token))
         {
-            Console.WriteLine("错误：本地尚无 DPAPI 加密 Token，请先运行已打补丁的雷神客户端自动同步。");
-            return 1;
+            string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
+            LogTokenHit? hit = LlogsScanner.ExtractLatestToken(LeigodLocator.GetCandidateLlogsDirs(leigodDir));
+            if (hit is null)
+            {
+                Console.WriteLine("错误：本地无 DPAPI 缓存 Token，且官方日志中未检测到可用 Token，请打开雷神或手机 App 手动暂停。");
+                return 1;
+            }
+
+            tokenStore.Save(hit.Token, hit.Source);
+            tokenRecord = new CachedTokenRecord
+            {
+                Token = hit.Token,
+                Source = hit.Source,
+                UpdatedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            };
+            logger.Info($"[CLI pause] 自动从官方日志补同步 Token（来源：{hit.Source}）");
         }
 
         using var api = new LeigodApiClient();
@@ -140,69 +191,39 @@ internal static class Program
     }
 
     /// <summary>
-    /// 检查并注入 <c>app.asar</c> 轻补丁；若雷神运行中被安全推迟，仍返回 0 以便安装脚本顺利完成。
-    /// </summary>
-    private static int RunPatch(string[] args, AppConfig config, FileLogger logger)
-    {
-        string? dirArg = GetOptionValue(args, "--dir");
-        bool force = args.Any(a => string.Equals(a, "--force", StringComparison.OrdinalIgnoreCase));
-        string? leigodDir = LeigodLocator.Locate(dirArg ?? config.LeigodDir);
-        if (leigodDir is null)
-        {
-            Console.WriteLine("错误：未找到雷神加速器安装目录，请使用 --dir 指定。");
-            return 1;
-        }
-
-        var healer = new AsarAutoHealer(logger);
-        HealResult res = healer.EnsurePatched(leigodDir, AppPaths.PipeName, force: force);
-        Console.WriteLine(res.Message);
-        return res.Success || res.DeferredUntilExit ? 0 : 1;
-    }
-
-    /// <summary>
-    /// 将指定或自动探测到的雷神 <c>app.asar</c> 还原为官方原版。
-    /// </summary>
-    private static int RunRestore(string[] args, AppConfig config, FileLogger logger)
-    {
-        string? dirArg = GetOptionValue(args, "--dir");
-        string? leigodDir = LeigodLocator.Locate(dirArg ?? config.LeigodDir);
-        if (leigodDir is null)
-        {
-            Console.WriteLine("错误：未找到雷神加速器安装目录，请使用 --dir 指定。");
-            return 1;
-        }
-
-        var healer = new AsarAutoHealer(logger);
-        HealResult res = healer.Restore(leigodDir);
-        Console.WriteLine(res.Message);
-        return res.Success ? 0 : 1;
-    }
-
-    /// <summary>
     /// 读取并按命令行开关更新 <c>config.json</c>，最后统一打印当前生效配置。
     /// </summary>
     private static int RunConfig(string[] args, AppConfig config)
     {
         bool changed = false;
 
-        string? notifyVal = GetOptionValue(args, "--notify");
-        if (TryParseBool(notifyVal, out bool notify))
+        if (TryParseBool(GetOptionValue(args, "--notify"), out bool notify))
         {
             config.NotifyOnPause = notify;
             changed = true;
         }
 
-        string? healVal = GetOptionValue(args, "--auto-heal");
-        if (TryParseBool(healVal, out bool autoHeal))
+        if (TryParseBool(GetOptionValue(args, "--fallback-reminder"), out bool fallbackReminder))
         {
-            config.AutoHealPatch = autoHeal;
+            config.FallbackReminder = fallbackReminder;
             changed = true;
         }
 
-        string? exitPauseVal = GetOptionValue(args, "--pause-on-exit");
-        if (TryParseBool(exitPauseVal, out bool pauseExit))
+        if (TryParseBool(GetOptionValue(args, "--shutdown-warn"), out bool shutdownWarn))
+        {
+            config.WarnOnShutdownWithoutToken = shutdownWarn;
+            changed = true;
+        }
+
+        if (TryParseBool(GetOptionValue(args, "--pause-on-exit"), out bool pauseExit))
         {
             config.PauseOnLeigodExit = pauseExit;
+            changed = true;
+        }
+
+        if (TryParseBool(GetOptionValue(args, "--pause-on-sleep"), out bool pauseSleep))
+        {
+            config.PauseOnShutdownOrSleep = pauseSleep;
             changed = true;
         }
 
@@ -219,40 +240,41 @@ internal static class Program
             Console.WriteLine("配置已保存。");
         }
 
-        Console.WriteLine($"配置文件   : {AppPaths.ConfigFile}");
-        Console.WriteLine($"LeigodDir  : {config.LeigodDir ?? "(自动探测)"}");
-        Console.WriteLine($"Notify     : {(config.NotifyOnPause ? "on" : "off")}");
-        Console.WriteLine($"AutoHeal   : {(config.AutoHealPatch ? "on" : "off")}");
-        Console.WriteLine($"PauseExit  : {(config.PauseOnLeigodExit ? "on" : "off")}");
-        Console.WriteLine($"PauseSleep : {(config.PauseOnShutdownOrSleep ? "on" : "off")}");
+        Console.WriteLine($"配置文件         : {AppPaths.ConfigFile}");
+        Console.WriteLine($"LeigodDir        : {config.LeigodDir ?? "(自动探测)"}");
+        Console.WriteLine($"Notify           : {(config.NotifyOnPause ? "on" : "off")}");
+        Console.WriteLine($"FallbackReminder : {(config.FallbackReminder ? "on" : "off")}");
+        Console.WriteLine($"ShutdownWarn     : {(config.WarnOnShutdownWithoutToken ? "on" : "off")}");
+        Console.WriteLine($"PauseExit        : {(config.PauseOnLeigodExit ? "on" : "off")}");
+        Console.WriteLine($"PauseSleep       : {(config.PauseOnShutdownOrSleep ? "on" : "off")}");
         return 0;
     }
 
     /// <summary>
-    /// 执行只读环境自检，报告雷神目录、版本、写入权限、补丁状态、管道名与数据路径。
+    /// 执行只读环境自检，报告雷神目录、版本、官方日志目录、文件数量、是否可探测 Token（不输出明文）及数据路径。
     /// </summary>
     private static int RunDoctor(AppConfig config, DpapiTokenStore tokenStore, FileLogger logger)
     {
         string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
-        var healer = new AsarAutoHealer(logger);
-        PatchCheckStatus patchStatus = healer.CheckStatus(leigodDir, out string? patchErr);
-        bool writable = leigodDir is not null && healer.CanWriteResources(leigodDir);
-        bool hasBackup = leigodDir is not null && File.Exists(LeigodLocator.GetBackupAsarPath(leigodDir));
+        IReadOnlyList<string> llogsDirs = LeigodLocator.GetCandidateLlogsDirs(leigodDir);
+        LlogsHealthSummary health = LlogsScanner.InspectHealth(llogsDirs);
         bool daemonRunning = IsDaemonRunning();
+        var sessionGuard = new SessionGuard();
 
         Console.WriteLine("=== LeigodAutoPause 环境自检 ===");
         Console.WriteLine($"[{(leigodDir is not null ? "OK" : "FAIL")}] 雷神安装目录 : {leigodDir ?? "未找到"}");
         if (leigodDir is not null)
         {
-            Console.WriteLine($"[{(LeigodLocator.GetVersion(leigodDir) is not null ? "OK" : "WARN")}] 雷神客户端版本 : {LeigodLocator.GetVersion(leigodDir) ?? "未知"}");
-            Console.WriteLine($"[{(writable ? "OK" : "WARN")}] resources 写权限 : {(writable ? "可写（更新后可静默重打）" : "只读（需安装器授权或管理员权限）")}");
-            Console.WriteLine($"[{(patchStatus == PatchCheckStatus.Patched ? "OK" : "INFO")}] app.asar 补丁 : {FormatPatchStatus(patchStatus, patchErr)}");
-            Console.WriteLine($"[INFO] 原版备份文件 : {(hasBackup ? "已存在" : "无")}");
+            string? ver = LeigodLocator.GetVersion(leigodDir);
+            Console.WriteLine($"[{(ver is not null ? "OK" : "WARN")}] 雷神客户端版本 : {ver ?? "未知"}");
         }
 
+        Console.WriteLine($"[{(health.ExistingDirs.Count > 0 ? "OK" : "WARN")}] 官方日志目录 : {(health.ExistingDirs.Count > 0 ? string.Join(" ; ", health.ExistingDirs) : "未找到")}");
+        Console.WriteLine($"[INFO] 日志文件统计 : http={health.HttpLogCount}, socket={health.SocketLogCount}, main={health.MainLogCount}");
+        Console.WriteLine($"[{(health.HasDetectableToken ? "OK" : "WARN")}] 日志 Token 探测 : {(health.HasDetectableToken ? $"可提取（来源={health.LatestTokenSource}, 时间={health.LatestTokenTimeUtc?.ToLocalTime():yyyy-MM-dd HH:mm:ss}，已隐藏明文）" : "暂未检测到（无 Token 时将自动降级为智能提醒）")}");
         Console.WriteLine($"[INFO] 守护进程状态 : {(daemonRunning ? "运行中" : "未运行")}");
-        Console.WriteLine($"[INFO] Named Pipe   : \\\\.\\pipe\\{AppPaths.PipeName}");
         Console.WriteLine($"[INFO] Token 加密盘 : {(File.Exists(tokenStore.FilePath) ? "存在" : "尚无")} ({tokenStore.FilePath})");
+        Console.WriteLine($"[INFO] 会话状态文件 : {(File.Exists(sessionGuard.FilePath) ? "存在" : "尚无")} ({sessionGuard.FilePath})");
         Console.WriteLine($"[INFO] 日志文件路径 : {logger.LogPath}");
         return 0;
     }
@@ -266,23 +288,15 @@ internal static class Program
     }
 
     /// <summary>
-    /// 供 Inno Setup 卸载器调用的清理流程：通知守护退出、移除开机自启、还原原版 <c>app.asar</c> 并删除本地数据目录。
+    /// 供 Inno Setup 卸载器调用的清理流程：通知守护退出、移除开机自启并删除本地数据目录（零入侵，无需还原雷神文件）。
     /// </summary>
-    private static int RunUninstallCleanup(AppConfig config, FileLogger logger)
+    private static int RunUninstallCleanup()
     {
         ShutdownWindow.PostStopSignalToRunningInstance();
         // 等待后台守护响应停止消息并释放互斥体与日志句柄后再清理目录。
         Thread.Sleep(600);
 
         RemoveAutoStart();
-
-        string? leigodDir = LeigodLocator.Locate(config.LeigodDir);
-        if (leigodDir is not null)
-        {
-            var healer = new AsarAutoHealer(logger);
-            HealResult res = healer.Restore(leigodDir);
-            Console.WriteLine(res.Message);
-        }
 
         try
         {
@@ -331,14 +345,26 @@ internal static class Program
         }
     }
 
-    // 将补丁状态枚举格式化为适合终端阅读的中文文案。
-    private static string FormatPatchStatus(PatchCheckStatus status, string? error) => status switch
+    // 将会话守卫状态格式化为简洁的中文摘要。
+    private static string FormatSessionState(SessionState s)
     {
-        PatchCheckStatus.Patched => "已注入轻补丁",
-        PatchCheckStatus.Unpatched => "官方原版（未打补丁）",
-        PatchCheckStatus.NotFound => $"未找到 ({error})",
-        _ => $"检测失败 ({error})"
-    };
+        if (s.PendingAutoPause)
+        {
+            return $"待自动补停（原因={s.LastTriggerReason ?? "未知"}）";
+        }
+
+        if (s.PendingReminder)
+        {
+            return $"待开机/唤醒强提醒（原因={s.LastTriggerReason ?? "未知"}）";
+        }
+
+        if (s.ActiveSession)
+        {
+            return "雷神会话活跃中（已落盘防断电）";
+        }
+
+        return "空闲（无未决会话）";
+    }
 
     // 在参数数组中查找指定选项名紧随其后的取值，未命中时返回 null。
     private static string? GetOptionValue(string[] args, string name)

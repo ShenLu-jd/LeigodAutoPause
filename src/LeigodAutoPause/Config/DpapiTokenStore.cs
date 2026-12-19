@@ -10,7 +10,7 @@ internal sealed class CachedTokenRecord
 {
     // 雷神主会话 account_token（明文仅存于加密前的内存与解密后的调用栈中）。
     public string Token { get; set; } = string.Empty;
-    // 捕获来源标识（如 "login"、"probe:get-login-info"、"unit-test"）。
+    // 捕获来源标识（如 "llogs:http"、"llogs:socket"、"unit-test"）。
     public string Source { get; set; } = string.Empty;
     // 本次同步写入的 UTC Unix 时间戳（单位：秒）。
     public long UpdatedAtUnixSeconds { get; set; }
@@ -24,7 +24,7 @@ internal sealed unsafe class DpapiTokenStore
 {
     // 加密凭据文件绝对路径，默认指向 %LocalAppData%\LeigodAutoPause\token.dat。
     private readonly string _filePath;
-    // 保护同进程内 Pipe 写入、CLI 读取与清理操作的并发安全。
+    // 保护同进程内日志同步写入、CLI 读取与清理操作的并发安全。
     private readonly object _gate = new();
 
     public DpapiTokenStore(string? filePath = null)
