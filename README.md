@@ -101,6 +101,8 @@ leigod-pause stop                             # 停止后台守护进程
 
 ## 从源码构建（开发者）
 
+项目模块职责、技术选型依据与内存控制细节见 [架构与技术选型说明](docs/ARCHITECTURE.md)。
+
 环境要求：Windows 10/11 x64、`.NET 10 SDK`、Windows SDK（Native AOT 链接所需）以及 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（仅打包安装包时需要）。可直接用 Rider 2026 或 Visual Studio 打开 `LeigodAutoPause.sln`。
 
 ```powershell
