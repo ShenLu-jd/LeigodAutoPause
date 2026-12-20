@@ -11,14 +11,14 @@
 | 指标 | 实测表现（Windows 10/11 x64） |
 | --- | --- |
 | 后台常驻内存 | 常驻约 **`1–5 MB`** |
-| CPU 占用 | 稳态 **`0%`** |
+| CPU 占用 | 稳态 **`0–0.1%`** |
 | 安装包 / 单文件体积 | `Setup.exe` 约 **`4.1 MB`**，Native AOT EXE 约 **`5.1 MB`** |
 | 外部依赖 | **零依赖**（无需安装 .NET 运行时） |
 | 入侵程度 | **完全零入侵**（不改 `app.asar`、不注入进程、无调试端口） |
 
 ## 快速安装与使用
 
-1. 前往 [GitHub Releases](https://github.com/ShenLu-jd/LeigodAutoPause/releases/latest) 下载最新的 `LeigodAutoPause-Setup-1.0.0.exe`。
+1. 前往 [GitHub Releases](https://github.com/ShenLu-jd/LeigodAutoPause/releases/latest) 下载最新的安装包（`LeigodAutoPause-Setup-*.exe`）。
 2. 双击运行安装向导（会自动探测雷神加速器安装目录，无需管理员权限）。
 3. 安装完成后，守护进程立即在后台隐形启动并配置开机静默自启，**无需任何手动登录或额外配置**。
 
@@ -52,7 +52,7 @@
 
 ### 5. 极致轻量化与隐形体验
 - 无 GUI 主窗口、无常驻托盘图标，仅在真正执行暂停或需要强提醒时弹出短暂气泡通知。
-- 采用单次 Toolhelp 进程快照、零分配进程名预过滤、PID 路径缓存、空闲态降频轮询与懒加载 `HttpClient`，稳态 CPU 为 `0%`，内存基本控制在 `1–5 MB`。
+- 采用单次 Toolhelp 进程快照、零分配进程名预过滤、PID 路径缓存、空闲态降频轮询与懒加载 `HttpClient`，稳态 CPU 约 `0–0.1%`，内存基本控制在 `1–5 MB`。
 
 ## 常用 CLI 命令
 
