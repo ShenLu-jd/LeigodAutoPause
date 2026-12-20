@@ -324,7 +324,8 @@ internal static class GameProcessDetector
     /// 从当前进程快照中筛选出正在运行的游戏进程列表。
     /// 优先级：用户忽略黑名单 &gt; 用户自定义白名单 &gt; 内置黑名单 &gt; 游戏库目录路径匹配 &gt; 清单已知主进程名匹配
     /// &gt; 独占全屏 D3D 检测（本地零配置） &gt; 可见窗口引擎/SDK 目录指纹（本地零配置）。
-    /// 可传入预构建的 <paramref name="prebuiltUserIgnored"/> 与 <paramref name="prebuiltUserCustom"/> 以避免每轮重复分配 HashSet。
+    /// 可传入预构建的 <paramref name="prebuiltUserIgnored"/> 与 <paramref name="prebuiltUserCustom"/> 以避免每轮重复分配 HashSet，
+    /// 也可传入 <paramref name="outputBuffer"/> 以原地复用输出列表减少 Gen0 分配。
     /// </summary>
     public static List<DetectedGameProcess> DetectActiveGames(
         IReadOnlyList<RunningProcessInfo> processes,
@@ -333,11 +334,21 @@ internal static class GameProcessDetector
         IReadOnlySet<uint>? visibleWindowPids = null,
         uint? exclusiveFullscreenD3dPid = null,
         IReadOnlySet<string>? prebuiltUserIgnored = null,
-        IReadOnlySet<string>? prebuiltUserCustom = null)
+        IReadOnlySet<string>? prebuiltUserCustom = null,
+        List<DetectedGameProcess>? outputBuffer = null)
     {
         IReadOnlySet<string> userIgnored = prebuiltUserIgnored ?? BuildNormalizedExeSet(config.IgnoredProcesses);
         IReadOnlySet<string> userCustom = prebuiltUserCustom ?? BuildNormalizedExeSet(config.CustomGameProcesses);
-        List<DetectedGameProcess> matched = new();
+        List<DetectedGameProcess> matched;
+        if (outputBuffer is not null)
+        {
+            outputBuffer.Clear();
+            matched = outputBuffer;
+        }
+        else
+        {
+            matched = new List<DetectedGameProcess>();
+        }
 
         foreach (RunningProcessInfo proc in processes)
         {

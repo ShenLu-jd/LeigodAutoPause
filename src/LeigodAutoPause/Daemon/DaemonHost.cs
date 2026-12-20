@@ -44,6 +44,8 @@ internal sealed class DaemonHost : IDisposable
     private readonly bool _simulateNoToken;
     // 是否在隐藏消息窗口就绪后弹一条“已在后台启动”提示（仅用户双击 EXE 或从开始菜单手动拉起时为 true，开机自启保持静默）。
     private readonly bool _notifyOnStart;
+    // 是否在检测到旧实例仍占有单实例互斥体时发送停止信号并等待接管（供覆盖升级与静默更新使用）。
+    private readonly bool _replaceExisting;
     // 统一停止信号，用于协同退出监测循环与开机/唤醒恢复任务。
     private readonly CancellationTokenSource _cts = new();
     // 接收关机/休眠/唤醒广播与卸载停止信号的不可见顶层 Win32 窗口。
@@ -80,6 +82,10 @@ internal sealed class DaemonHost : IDisposable
     private readonly HashSet<uint> _reusableVisiblePids = new();
     // 单次快照扫描期间复用的候选进程输出列表。
     private readonly List<RunningProcessInfo> _reusableCandidates = new();
+    // 单次游戏识别期间复用的活跃游戏结果列表，消除轮询热路径上剩余的 List 分配。
+    private readonly List<DetectedGameProcess> _reusableActiveGames = new();
+    // 防止多次暂停事件重复叠加调度延迟冷回收的原子闸门（0=空闲，1=已调度）。
+    private int _postPauseTrimScheduled;
     // 最近一次执行游戏进程检测的 UTC 时间（用于空闲态 4 秒自适应降频）。
     private DateTimeOffset _lastGameWatchUtc = DateTimeOffset.MinValue;
     // 标记启动冷路径完成后是否已执行过一次工作集收缩。
@@ -92,18 +98,21 @@ internal sealed class DaemonHost : IDisposable
     /// </summary>
     /// <param name="simulateNoToken">为 true 时仅在内存中模拟无 Token 降级态，不读取也不修改 <c>token.dat</c>。</param>
     /// <param name="notifyOnStart">为 true 时在守护窗口就绪后弹出启动成功气泡，用于双击 EXE 的交互反馈。</param>
+    /// <param name="replaceExisting">为 true 时若旧守护仍占有互斥体，会先发送停止信号并最多等待 4 秒接管。</param>
     public DaemonHost(
         AppConfig config,
         DpapiTokenStore tokenStore,
         FileLogger logger,
         bool simulateNoToken = false,
-        bool notifyOnStart = false)
+        bool notifyOnStart = false,
+        bool replaceExisting = false)
     {
         _config = config;
         _tokenStore = tokenStore;
         _logger = logger;
         _simulateNoToken = simulateNoToken;
         _notifyOnStart = notifyOnStart;
+        _replaceExisting = replaceExisting;
         _sessionGuard = new SessionGuard();
         _api = new LeigodApiClient();
         _userIgnoredExeSet = GameProcessDetector.BuildNormalizedExeSet(config.IgnoredProcesses);
@@ -122,53 +131,83 @@ internal sealed class DaemonHost : IDisposable
     /// </summary>
     public int Run()
     {
-        // 第一阶段：获取当前会话级单实例互斥体，防止开机自启与手动启动并存。
-        using var mutex = new Mutex(initiallyOwned: true, AppPaths.MutexName, out bool createdNew);
-        if (!createdNew)
+        // 第一阶段：获取当前会话级单实例互斥体；升级模式（--replace）会主动通知旧实例退出并等待接管。
+        using Mutex mutex = new(initiallyOwned: true, AppPaths.MutexName, out bool createdNew);
+        bool ownsMutex = createdNew;
+        if (!ownsMutex && _replaceExisting)
+        {
+            _logger.Info($"[v{AppPaths.AppVersion}] 检测到旧守护进程仍在运行，正在请求停止并等待接管...");
+            _ = ShutdownWindow.PostStopSignalToRunningInstance();
+            try
+            {
+                ownsMutex = mutex.WaitOne(TimeSpan.FromSeconds(4));
+            }
+            catch (AbandonedMutexException)
+            {
+                // 旧进程异常退出遗弃了互斥体，当前实例已安全接管所有权。
+                ownsMutex = true;
+            }
+        }
+
+        if (!ownsMutex)
         {
             _logger.Info("守护进程已在运行中，跳过重复启动");
             return 0;
         }
 
-        // 第二阶段：定位雷神安装目录；非模拟模式下预热本地 DPAPI Token 并先尝试同步官方日志中的最新凭据。
-        if (_simulateNoToken)
-        {
-            _logger.Info($"守护进程启动（PID={Environment.ProcessId}，降级提醒模拟模式：忽略本地与日志 Token）");
-            _cachedToken = null;
-        }
-        else
-        {
-            _logger.Info($"守护进程启动（PID={Environment.ProcessId}，零入侵双日志模式）");
-            _cachedToken = _tokenStore.Load()?.Token;
-        }
-
-        _leigodDir = LeigodLocator.Locate(_config.LeigodDir);
-        _logger.Info($"雷神安装目录：{_leigodDir ?? "未发现"}");
-
-        TrySyncTokenFromLlogs("startup");
-
-        // 第三阶段：启动隐藏 Win32 消息窗口，必要时给出手动启动反馈，异步执行一次开机/遗留会话恢复并进入轻量监测循环。
-        _window.Start();
-        if (_notifyOnStart)
-        {
-            _window.ShowNotification("LeigodAutoPause 已在后台启动", "关闭雷神或关机时将自动为你暂停计时");
-        }
-        Task startupRecovery = RecoverPendingSessionAsync("startup", _cts.Token);
-
         try
         {
-            MonitorLoop(_cts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            // 正常收到停止信号后退出主循环。
+            // 第二阶段：定位雷神安装目录；非模拟模式下预热本地 DPAPI Token 并先尝试同步官方日志中的最新凭据。
+            if (_simulateNoToken)
+            {
+                _logger.Info($"守护进程启动（v{AppPaths.AppVersion}，PID={Environment.ProcessId}，降级提醒模拟模式：忽略本地与日志 Token）");
+                _cachedToken = null;
+            }
+            else
+            {
+                _logger.Info($"守护进程启动（v{AppPaths.AppVersion}，PID={Environment.ProcessId}，零入侵双日志模式）");
+                _cachedToken = _tokenStore.Load()?.Token;
+            }
+
+            _leigodDir = LeigodLocator.Locate(_config.LeigodDir);
+            _logger.Info($"雷神安装目录：{_leigodDir ?? "未发现"}");
+
+            TrySyncTokenFromLlogs("startup");
+
+            // 第三阶段：启动隐藏 Win32 消息窗口，必要时给出手动启动反馈，异步执行一次开机/遗留会话恢复并进入轻量监测循环。
+            _window.Start();
+            if (_notifyOnStart)
+            {
+                _window.ShowNotification("LeigodAutoPause 已在后台启动", "关闭雷神或关机时将自动为你暂停计时");
+            }
+            Task startupRecovery = RecoverPendingSessionAsync("startup", _cts.Token);
+
+            try
+            {
+                MonitorLoop(_cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常收到停止信号后退出主循环。
+            }
+            finally
+            {
+                _cts.Cancel();
+                try { startupRecovery.Wait(TimeSpan.FromSeconds(1)); } catch { }
+                _window.Dispose();
+                _logger.Info("守护进程已退出");
+            }
         }
         finally
         {
-            _cts.Cancel();
-            try { startupRecovery.Wait(TimeSpan.FromSeconds(1)); } catch { }
-            _window.Dispose();
-            _logger.Info("守护进程已退出");
+            try
+            {
+                mutex.ReleaseMutex();
+            }
+            catch (ApplicationException)
+            {
+                // 互斥体若因异常路径未由当前线程持有，忽略释放异常。
+            }
         }
 
         return 0;
@@ -608,7 +647,8 @@ internal sealed class DaemonHost : IDisposable
                 visiblePids,
                 fullscreenD3dPid,
                 _userIgnoredExeSet,
-                _userCustomExeSet);
+                _userCustomExeSet,
+                _reusableActiveGames);
 
             int graceSec = Math.Clamp(_config.GameExitGraceSeconds, 30, 1800);
             TimeSpan graceDuration = TimeSpan.FromSeconds(graceSec);
@@ -651,6 +691,32 @@ internal sealed class DaemonHost : IDisposable
     // 零分配预过滤回调：在调用 OpenProcess 之前直接排除系统进程与黑白名单无关进程。
     private bool ShouldSkipGameCandidate(ReadOnlySpan<char> exeNameSpan) =>
         GameProcessDetector.ShouldSkipProcessName(exeNameSpan, _userIgnoredExeSet, _userCustomExeSet);
+
+    // 在自动暂停通知展示结束后（等待 6.5 秒）补做一次冷回收，压回首次 TLS 握手留下的可回收页。
+    private void SchedulePostPauseMemoryTrim()
+    {
+        if (Interlocked.Exchange(ref _postPauseTrimScheduled, 1) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(6500), _cts.Token).ConfigureAwait(false);
+                TrimWorkingSetAfterColdWork();
+            }
+            catch (OperationCanceledException)
+            {
+                // 守护退出时正常取消等待。
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _postPauseTrimScheduled, 0);
+            }
+        });
+    }
 
     // 在启动初始化、10 分钟低频全盘扫描或托管堆超阈值时执行强制压缩回收并归还冷页给操作系统。
     private static void TrimWorkingSetAfterColdWork()
@@ -752,9 +818,19 @@ internal sealed class DaemonHost : IDisposable
                             : "检测到雷神退出，已为你暂停计时");
                         _window.ShowNotification(title, body);
                     }
+                    if (!trigger.StartsWith("system:", StringComparison.Ordinal))
+                    {
+                        SchedulePostPauseMemoryTrim();
+                    }
                     return PauseOutcome.PausedNow;
 
                 case PauseOutcome.AlreadyPaused:
+                    if (!trigger.StartsWith("system:", StringComparison.Ordinal))
+                    {
+                        SchedulePostPauseMemoryTrim();
+                    }
+                    return result.Outcome;
+
                 case PauseOutcome.SessionExpired:
                     return result.Outcome;
             }

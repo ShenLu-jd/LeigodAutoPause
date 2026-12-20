@@ -14,6 +14,21 @@ internal static class AppPaths
     public const string AutoStartValueName = "LeigodAutoPause";
     // 隐藏顶层消息窗口的类名，供 CLI stop 与卸载流程通过 FindWindowW 定位运行中守护。
     public const string ShutdownWindowClassName = "LeigodAutoPauseHiddenWnd";
+    // 当前程序版本号（自动读取程序集 Version，兼容 Native AOT 与 CI -p:Version 动态注入）。
+    public static string AppVersion { get; } = ResolveAppVersion();
+
+    // 从程序集元数据提取三段式语义版本号，缺失时回退 "1.0.0"。
+    private static string ResolveAppVersion()
+    {
+        Version? version = typeof(AppPaths).Assembly.GetName().Version;
+        if (version is null)
+        {
+            return "1.0.0";
+        }
+
+        int build = Math.Max(0, version.Build);
+        return $"{version.Major}.{version.Minor}.{build}";
+    }
 
     // 运行期数据根目录（config.json、token.dat、session.json、app.log）。
     public static string DataDir { get; } = Path.Combine(

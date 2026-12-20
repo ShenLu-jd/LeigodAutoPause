@@ -6,7 +6,7 @@
 
 #define MyAppName "LeigodAutoPause"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 #define MyAppExeName "leigod-pause.exe"
 
@@ -45,8 +45,8 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Filename: "{app}\{#MyAppExeName}"; Parameters: "config --leigod-dir ""{code:GetLeigodDir}"""; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
 ; 尝试从官方 llogs 只读同步一次最新 Token（DPAPI 加密保存，不阻塞安装）
 Filename: "{app}\{#MyAppExeName}"; Parameters: "sync"; Flags: runhidden waituntilterminated; Check: HasValidLeigodDir
-; 立即启动后台隐形守护进程
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"; Flags: nowait runhidden skipifsilent
+; 立即启动后台隐形守护进程（带 --replace 接管任何残余旧实例；移除 skipifsilent 确保静默升级也自动拉起新版）
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon --replace"; Flags: nowait runhidden
 
 [UninstallRun]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "uninstall-cleanup"; Flags: runhidden waituntilterminated; RunOnceId: "CleanupLeigodAutoPause"
@@ -118,17 +118,36 @@ begin
   Result := (LeigodDirPage.Values[0] <> '') and (FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'leigod.exe') or FileExists(AddBackslash(LeigodDirPage.Values[0]) + 'resources\app.asar'));
 end;
 
-// 覆盖安装或升级前先向已运行的旧守护发送停止信号，避免替换 leigod-pause.exe 时报文件占用。
+// 覆盖安装或换目录升级前跨目录停止运行中的旧守护：
+// 1) 通过隐藏窗口类名发送 WM_APP_STOP_DAEMON ($8003) 优雅停机；
+// 2) 每 150ms 轮询等待最多 3000ms 确认窗口销毁；
+// 3) 若仍未退出（例如正卡在网络请求中），使用 taskkill 兜底强杀以防文件占用或抢锁失败。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ExistingExe: string;
+  Hwnd: HWND;
+  Retries: Integer;
   ResultCode: Integer;
 begin
   Result := '';
-  ExistingExe := ExpandConstant('{app}\{#MyAppExeName}');
-  if FileExists(ExistingExe) then
+  Hwnd := FindWindowByClassName('LeigodAutoPauseHiddenWnd');
+  if Hwnd <> 0 then
   begin
-    Exec(ExistingExe, 'stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(600);
+    PostMessage(Hwnd, $8003, 0, 0);
+    Retries := 0;
+    while (FindWindowByClassName('LeigodAutoPauseHiddenWnd') <> 0) and (Retries < 20) do
+    begin
+      Sleep(150);
+      Retries := Retries + 1;
+    end;
+
+    if FindWindowByClassName('LeigodAutoPauseHiddenWnd') <> 0 then
+    begin
+      Exec('taskkill.exe', '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(300);
+    end
+    else
+    begin
+      Sleep(200);
+    end;
   end;
 end;

@@ -311,6 +311,39 @@ public sealed class GameDetectorTests : IDisposable
         Assert.False(GameProcessDetector.ShouldSkipProcessName("BigWalk.exe".AsSpan(), userIgnored, userCustom));
     }
 
+    /// <summary>
+    /// 验证 DetectActiveGames 支持原地复用 outputBuffer 并在每轮自动清空旧结果，同时校验 AppVersion 为三段式版本号。
+    /// </summary>
+    [Fact]
+    public void DetectActiveGames_ReusesOutputBuffer_AndAppVersionIsValid()
+    {
+        GameLibraryCatalog catalog = new(
+            [new GameLibraryEntry("Steam", @"D:\Game\Steam\steamapps\common\")],
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            DateTimeOffset.UtcNow);
+
+        List<DetectedGameProcess> buffer = new()
+        {
+            new DetectedGameProcess(999, "stale.exe", null, "custom-exe", "Stale")
+        };
+
+        List<RunningProcessInfo> procs =
+        [
+            new(123, "r5apex.exe", @"D:\Game\Steam\steamapps\common\Apex\r5apex.exe")
+        ];
+
+        List<DetectedGameProcess> result = GameProcessDetector.DetectActiveGames(
+            procs,
+            catalog,
+            new AppConfig(),
+            outputBuffer: buffer);
+
+        Assert.Same(buffer, result);
+        Assert.Single(buffer);
+        Assert.Equal("Apex", buffer[0].DisplayLabel);
+        Assert.Matches(@"^\d+\.\d+\.\d+$", AppPaths.AppVersion);
+    }
+
     public void Dispose()
     {
         try

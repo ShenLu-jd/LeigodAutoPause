@@ -29,7 +29,8 @@ internal static class Program
         if (args.Length > 0 && string.Equals(args[0], "--daemon", StringComparison.OrdinalIgnoreCase))
         {
             bool simulateNoToken = args.Skip(1).Any(a => string.Equals(a, "--simulate-no-token", StringComparison.OrdinalIgnoreCase));
-            using var daemon = new DaemonHost(config, tokenStore, logger, simulateNoToken);
+            bool replaceExisting = args.Skip(1).Any(a => string.Equals(a, "--replace", StringComparison.OrdinalIgnoreCase));
+            using DaemonHost daemon = new(config, tokenStore, logger, simulateNoToken, notifyOnStart: false, replaceExisting: replaceExisting);
             return daemon.Run();
         }
 
@@ -110,11 +111,11 @@ internal static class Program
     // 打印命令行用法与子命令说明。
     private static void PrintHelp()
     {
-        Console.WriteLine("LeigodAutoPause v1.0.0 — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
+        Console.WriteLine($"LeigodAutoPause v{AppPaths.AppVersion} — 雷神加速器零入侵自动暂停与关机兜底提醒工具");
         Console.WriteLine("提示：直接双击 leigod-pause.exe 或点击开始菜单快捷方式，会自动在后台启动或检查守护状态。");
         Console.WriteLine();
         Console.WriteLine("用法:");
-        Console.WriteLine("  leigod-pause --daemon [--simulate-no-token]  启动后台隐形守护（可纯内存模拟无 Token）");
+        Console.WriteLine("  leigod-pause --daemon [--replace] [--simulate-no-token]  启动后台隐形守护（--replace 用于升级接管旧实例）");
         Console.WriteLine("  leigod-pause status                查看守护、雷神、日志源、会话与 Token 状态");
         Console.WriteLine("  leigod-pause sync                  立即从雷神官方 llogs 只读提取并加密保存 Token");
         Console.WriteLine("  leigod-pause pause                 立即调用云端接口执行暂停");
@@ -162,6 +163,7 @@ internal static class Program
         SessionState session = new SessionGuard().Load();
 
         Console.WriteLine("=== LeigodAutoPause 状态 ===");
+        Console.WriteLine($"程序版本   : v{AppPaths.AppVersion}");
         Console.WriteLine($"运行模式   : 零入侵双日志自动暂停 + 游戏退出宽限监控 + 降级智能提醒");
         Console.WriteLine($"守护进程   : {(daemonRunning ? "运行中" : "未运行")}");
         Console.WriteLine($"雷神进程   : {(leigodRunning ? "运行中" : "未运行")}");
